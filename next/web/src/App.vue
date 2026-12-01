@@ -1,5 +1,12 @@
 <script setup>
-import { ref, computed, onMounted } from "vue";
+import {
+  ref,
+  computed,
+  onMounted,
+  onBeforeUnmount,
+  watch,
+  nextTick,
+} from "vue";
 import {
   Aperture,
   Compass,
@@ -23,6 +30,22 @@ import {
   Settings,
   Menu,
   RefreshCw,
+  Camera,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ArrowLeft,
+  PencilLine,
+  Send,
+  Check,
+  Globe,
+  UserRound,
+  Quote,
+  MoreHorizontal,
+  Save,
+  Play,
+  UploadCloud,
+  Grip,
 } from "lucide-vue-next";
 const user = ref(null),
   token = ref(localStorage.getItem("moment-token") || ""),
@@ -64,6 +87,115 @@ const authForm = ref({ username: "", password: "", nickname: "" }),
     media: [],
     id: null,
   });
+const mediaIndex = ref(0),
+  accountMenu = ref(false),
+  ownerMenu = ref(false),
+  hoverScore = ref(0),
+  draftSaved = ref(""),
+  fileInput = ref(null),
+  sort = ref("latest");
+const categoryTags = computed(() =>
+  [
+    ...new Set([
+      ...tags.value.map((t) => t.name),
+      "校园",
+      "学习",
+      "日常",
+      "旅行",
+      "美食",
+      "运动",
+    ]),
+  ].slice(0, 9),
+);
+const activeMedia = computed(() => selected.value?.media[mediaIndex.value]);
+const isWorkspace = computed(
+  () => view.value === "admin" || ["editor", "detail"].includes(modal.value),
+);
+function feedScroll() {
+  nextTick(() =>
+    document
+      .getElementById("moments-feed")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" }),
+  );
+}
+function chooseTag(value) {
+  tag.value = value;
+  load();
+  feedScroll();
+}
+function chooseTopic(t) {
+  topic.value = String(t.id);
+  load();
+  feedScroll();
+}
+function closePage() {
+  modal.value = "";
+  ownerMenu.value = false;
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+function saveDraft() {
+  localStorage.setItem(
+    "moment-web-draft-" + user.value.id,
+    JSON.stringify(editor.value),
+  );
+  draftSaved.value = new Date().toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  notice("草稿已保存到本机");
+}
+function restoreDraft() {
+  try {
+    const draft = JSON.parse(
+      localStorage.getItem("moment-web-draft-" + user.value.id) || "null",
+    );
+    if (draft && !draft.id) editor.value = draft;
+  } catch {
+    /* 旧草稿无效时使用空表单 */
+  }
+}
+async function dropFiles(e) {
+  if (uploading.value) return;
+  await upload({ target: { files: e.dataTransfer.files, value: "" } });
+}
+function trapFocus(e) {
+  const items = [
+    ...e.currentTarget.querySelectorAll("button,input,select,textarea,a[href]"),
+  ].filter((x) => !x.disabled);
+  const first = items[0],
+    last = items.at(-1);
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last?.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first?.focus();
+  }
+}
+function escapeKey(e) {
+  if (e.key === "Escape") {
+    if (["auth", "password", "about"].includes(modal.value)) modal.value = "";
+    accountMenu.value = false;
+    ownerMenu.value = false;
+  }
+}
+watch(
+  () => modal.value,
+  async (value) => {
+    document.body.style.overflow = ["auth", "password", "about"].includes(value)
+      ? "hidden"
+      : "";
+    if (value) {
+      await nextTick();
+      document.querySelector(".dialog input")?.focus();
+    }
+  },
+);
+onMounted(() => window.addEventListener("keydown", escapeKey));
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", escapeKey);
+  document.body.style.overflow = "";
+});
 const title = computed(
   () =>
     ({ discover: "发现片刻", mine: "我的回忆", admin: "管理工作台" })[
@@ -135,6 +267,7 @@ async function load(reset = true) {
   try {
     const params = new URLSearchParams({
       page: String(page.value),
+      sort: sort.value,
       q: q.value,
       tag: tag.value,
       topic: topic.value,
@@ -154,6 +287,10 @@ async function load(reset = true) {
 }
 async function navigate(v) {
   if (v === "mine" && !needLogin()) return;
+  modal.value = "";
+  accountMenu.value = false;
+  ownerMenu.value = false;
+  window.scrollTo({ top: 0, behavior: "instant" });
   view.value = v;
   location.hash = v === "admin" ? "admin" : "";
   page.value = 1;
@@ -205,9 +342,13 @@ function publish(p) {
         media: [],
         id: null,
       };
+  if (!p) restoreDraft();
+  draftSaved.value = "";
   open("editor");
+  window.scrollTo({ top: 0, behavior: "instant" });
 }
 async function upload(e) {
+  if (uploading.value) return;
   uploading.value = true;
   try {
     for (const file of [...e.target.files]) {
@@ -240,6 +381,7 @@ async function save() {
       },
     });
     modal.value = "";
+    if (!f.id) localStorage.removeItem("moment-web-draft-" + user.value.id);
     await load();
     notice(f.id ? "片刻已更新" : "你的片刻已发布");
     tags.value = await api("/tags");
@@ -251,9 +393,12 @@ async function detail(p) {
     comments.value = (
       await api("/posts/" + p.id + "/comments?pageSize=50")
     ).items;
-    score.value = 0;
+    score.value = selected.value.myScore || 0;
+    mediaIndex.value = 0;
+    ownerMenu.value = false;
     comment.value = "";
     open("detail");
+    window.scrollTo({ top: 0, behavior: "instant" });
   });
 }
 async function rate(n) {
@@ -379,289 +524,731 @@ onMounted(async () => {
   }
 });
 </script>
-
 <template>
-  <div class="shell">
-    <aside class="sidebar">
-      <a class="brand" href="#" @click.prevent="navigate('discover')"
-        ><span class="brand-icon"><Aperture :size="25" /></span
-        ><b>片刻<span>MOMENT</span></b></a
-      >
-      <div class="nav-label">把日常留给以后</div>
-      <nav>
-        <button
-          :class="{ active: view === 'discover' }"
-          @click="navigate('discover')"
+  <div
+    class="moment-app"
+    :class="{
+      workspace: isWorkspace,
+      reading: modal === 'detail',
+      creating: modal === 'editor',
+    }"
+  >
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="wordmark" href="#" @click.prevent="navigate('discover')"
+          ><span class="brand-symbol"
+            ><Aperture :size="25" :stroke-width="1.8" /></span
+          ><b>片刻 <span>MOMENT</span></b></a
         >
-          <Compass />发现片刻<span>探索</span>
-        </button>
-        <button :class="{ active: view === 'mine' }" @click="navigate('mine')">
-          <BookOpen />我的回忆
-        </button>
-        <button @click="publish()"><Plus />记录一个片刻</button>
-        <template v-if="user?.role === 'ADMIN'"
-          ><div class="nav-label space">工作空间</div>
+        <nav aria-label="主导航" class="main-nav">
           <button
-            :class="{ active: view === 'admin' }"
+            :class="{ active: view === 'discover' && !modal }"
+            @click="navigate('discover')"
+          >
+            发现
+          </button>
+          <button :class="{ active: modal === 'editor' }" @click="publish()">
+            <PencilLine :size="17" />发布
+          </button>
+          <button
+            :class="{ active: view === 'mine' && !modal }"
+            @click="navigate('mine')"
+          >
+            我的回忆
+          </button>
+          <button
+            v-if="user?.role === 'ADMIN'"
+            :class="{ active: view === 'admin' && !modal }"
             @click="navigate('admin')"
           >
-            <ShieldCheck />管理工作台
-          </button></template
+            管理工作台
+          </button>
+        </nav>
+        <form
+          class="header-search"
+          @submit.prevent="
+            view = 'discover';
+            modal = '';
+            load();
+            feedScroll();
+          "
         >
-      </nav>
-      <div class="sidebar-note">
-        <Aperture :size="30" />
-        <p>生活不必很特别，<br />也值得被记录。</p>
-        <span>MAKE ROOM FOR THE ORDINARY.</span>
-      </div>
-      <div class="account" v-if="user">
-        <div class="avatar">{{ user.nickname.slice(0, 1) }}</div>
-        <div>
-          <b>{{ user.nickname }}</b
-          ><button @click="open('password')">账号设置</button>
+          <Search :size="18" /><input
+            v-model="q"
+            aria-label="搜索片刻"
+            placeholder="搜索片刻、作者或标签…"
+          /><button aria-label="提交搜索"><ArrowUpRight :size="17" /></button>
+        </form>
+        <div class="header-account" v-if="user">
+          <button
+            class="account-trigger"
+            @click="accountMenu = !accountMenu"
+            aria-label="用户菜单"
+            :aria-expanded="accountMenu"
+          >
+            <span class="avatar">{{ user.nickname.slice(0, 1) }}</span
+            ><ChevronDown :size="14" />
+          </button>
+          <div class="account-dropdown" v-if="accountMenu">
+            <b>{{ user.nickname }}</b
+            ><small>@{{ user.username }}</small
+            ><button
+              @click="
+                open('password');
+                accountMenu = false;
+              "
+            >
+              <Settings :size="16" />账号与安全</button
+            ><button
+              @click="
+                logout();
+                accountMenu = false;
+              "
+            >
+              <LogOut :size="16" />退出登录
+            </button>
+          </div>
         </div>
-        <button aria-label="退出登录" @click="logout">
-          <LogOut :size="18" />
+        <button v-else class="header-login" @click="open('auth')">
+          <UserRound :size="18" />登录 / 注册
         </button>
       </div>
-      <button v-else class="login-side" @click="open('auth')">
-        登录 / 加入片刻
-      </button>
-    </aside>
+    </header>
     <main>
-      <header class="topbar">
-        <span
-          ><span class="breadcrumb">片刻空间</span><span class="slash">/</span
-          >{{ title }}</span
-        >
-        <div>
-          <button class="plain" v-if="!user" @click="open('auth')">登录</button
-          ><button class="primary small" @click="publish()">
-            <Plus :size="16" />记录片刻
-          </button>
-        </div>
-      </header>
-      <div class="content" v-if="view !== 'admin'">
-        <div class="heading">
-          <div>
-            <div class="eyebrow">
-              {{
-                view === "mine"
-                  ? "YOUR PERSONAL COLLECTION"
-                  : "A LITTLE PAUSE, A LITTLE WONDER"
-              }}
-            </div>
-            <h1>
-              {{
-                view === "mine" ? "把日子，慢慢收藏。" : "普通日常，也有闪光。"
-              }}
-            </h1>
-            <p>
-              {{
-                view === "mine"
-                  ? "你记录的每一个片刻，都是未来的礼物。"
-                  : "一张照片、一段声音之外的故事，和此刻的你。"
-              }}
-            </p>
-          </div>
-          <span class="date-badge"
-            ><CalendarDays :size="17" />{{
-              new Date().toLocaleDateString("zh-CN", {
-                month: "long",
-                day: "numeric",
-              })
-            }}</span
-          >
-        </div>
-        <section v-if="view === 'discover'" class="theme-banner">
-          <div>
-            <span class="theme-label"><span></span>本期主题 · OPEN CALL</span>
-            <h2>收集一束光</h2>
-            <p>
-              窗边、树下、回家路上。<br />记录光落下的地方，也记录那个停下来的你。
-            </p>
-            <button
-              @click="
-                topic = '1';
-                publish();
-              "
-            >
-              参与主题 <ArrowUpRight :size="17" />
+      <template
+        v-if="view !== 'admin' && !['editor', 'detail'].includes(modal)"
+      >
+        <section v-if="view === 'discover'" class="campus-hero">
+          <img
+            class="hero-photo"
+            src="/images/campus-sunset.png"
+            alt="晚霞下的校园钟塔与教学楼"
+            fetchpriority="high"
+          />
+          <div class="hero-shade"></div>
+          <div class="hero-inner">
+            <span class="hero-kicker">MOMENT / CAMPUS JOURNAL</span>
+            <h1>记录大学的每一个片刻</h1>
+            <p>用影像与文字，留住属于我们的青春日常</p>
+            <button class="hero-cta" @click="publish()">
+              <Camera :size="21" />发布片刻
             </button>
-          </div>
-          <div class="banner-art" aria-hidden="true">
-            <div class="sun"></div>
-            <div class="window-lines"></div>
-            <div class="hill back"></div>
-            <div class="hill front"></div>
-            <span>LIGHT<br />IN EVERYDAY.</span>
+            <div class="hero-note">
+              <span>平凡的日子，也值得被认真收藏。</span
+              ><button @click="open('about')">
+                关于片刻 <ArrowUpRight :size="15" />
+              </button>
+            </div>
           </div>
         </section>
-        <div class="section-head">
+        <section v-else class="personal-banner">
           <div>
-            <h2>{{ view === "mine" ? "我的片刻" : "片刻广场" }}</h2>
-            <span>{{ total }} 个被留下的瞬间</span>
+            <span class="eyebrow">MY MOMENT COLLECTION</span>
+            <h1>把日子，慢慢收藏。</h1>
+            <p>{{ user?.nickname }}，这里是属于你的校园记忆。</p>
           </div>
-          <button class="plain" @click="filters = !filters">
-            <SlidersHorizontal :size="17" />{{
-              filters ? "收起筛选" : "筛选与检索"
-            }}
+          <button class="outline-light" @click="publish()">
+            <Plus :size="19" />记录新的片刻
           </button>
+        </section>
+        <div class="community-layout" id="moments-feed">
+          <section class="feed-column">
+            <div class="feed-toolbar">
+              <div class="feed-title">
+                <h2>{{ view === "mine" ? "我的回忆" : "片刻广场" }}</h2>
+                <span>{{ total }} 个片刻</span>
+              </div>
+              <div class="feed-actions">
+                <button
+                  :class="{ selected: filters }"
+                  @click="filters = !filters"
+                >
+                  <SlidersHorizontal :size="16" />筛选</button
+                ><label class="sort-select"
+                  ><select
+                    v-model="sort"
+                    @change="load()"
+                    aria-label="内容排序"
+                  >
+                    <option value="latest">最新发布</option>
+                    <option value="rating">评分优先</option>
+                    <option value="comments">最多回应</option></select
+                  ><ChevronDown :size="14"
+                /></label>
+              </div>
+            </div>
+            <div class="category-tabs" aria-label="标签分类">
+              <button :class="{ active: !tag }" @click="chooseTag('')">
+                全部</button
+              ><button
+                v-for="t in categoryTags"
+                :key="t"
+                :class="{ active: tag === t }"
+                @click="chooseTag(t)"
+              >
+                {{ t }}
+              </button>
+            </div>
+            <form v-if="filters" class="filter-panel" @submit.prevent="load()">
+              <label
+                >关键词<input
+                  v-model="q"
+                  placeholder="标题、文字或作者" /></label
+              ><label>开始日期<input v-model="from" type="date" /></label
+              ><label>结束日期<input v-model="to" type="date" /></label
+              ><label
+                >主题<select v-model="topic">
+                  <option value="">所有主题</option>
+                  <option v-for="t in topics" :key="t.id" :value="t.id">
+                    {{ t.title }}
+                  </option>
+                </select></label
+              ><button class="primary">应用筛选</button
+              ><button
+                class="subtle"
+                type="button"
+                @click="
+                  q = '';
+                  from = '';
+                  to = '';
+                  tag = '';
+                  topic = '';
+                  load();
+                "
+              >
+                重置
+              </button>
+            </form>
+            <div v-if="topic || q" class="active-query">
+              <span v-if="q">搜索：{{ q }}</span
+              ><span v-if="topic"
+                >主题：{{
+                  topics.find((t) => String(t.id) === String(topic))?.title
+                }}</span
+              ><button
+                aria-label="清除搜索与主题"
+                @click="
+                  q = '';
+                  topic = '';
+                  load();
+                "
+              >
+                <X :size="14" />
+              </button>
+            </div>
+            <div class="state" v-if="loading">
+              <RefreshCw class="spin" :size="22" />
+              <p>正在寻找那些值得记住的片刻…</p>
+            </div>
+            <div class="state" v-else-if="error">
+              <p class="error">{{ error }}</p>
+              <button class="primary" @click="load()">重新加载</button>
+            </div>
+            <div class="state" v-else-if="!posts.length">
+              <BookOpen :size="30" />
+              <h3>故事还没开始</h3>
+              <p>换个筛选试试，或留下属于你的第一个片刻。</p>
+              <button class="primary" @click="publish()">记录一个片刻</button>
+            </div>
+            <div class="photo-grid" v-else>
+              <article
+                class="moment-card"
+                v-for="p in posts"
+                :key="p.id"
+                :class="{ 'text-moment': !p.media.length }"
+              >
+                <button
+                  class="photo-cover"
+                  v-if="p.media.length"
+                  @click="detail(p)"
+                  :aria-label="'查看：' + p.title"
+                >
+                  <img
+                    v-if="p.media[0].type === 'image'"
+                    :src="mediaUrl(p.media[0])"
+                    :alt="p.title"
+                    loading="lazy"
+                  /><video
+                    v-else
+                    :src="mediaUrl(p.media[0])"
+                    preload="metadata"
+                    muted
+                  /><span
+                    v-if="p.media[0].type === 'video'"
+                    class="video-marker"
+                    ><Play :size="15" />视频</span
+                  ><span v-else-if="p.media.length > 1" class="count-marker"
+                    ><ImagePlus :size="13" />{{ p.media.length }}</span
+                  >
+                  <div class="cover-caption">
+                    <h3>{{ p.title }}</h3>
+                    <div>
+                      <span>{{
+                        p.tags
+                          .slice(0, 2)
+                          .map((t) => "# " + t)
+                          .join("　")
+                      }}</span
+                      ><span class="cover-score"
+                        ><Star :size="15" />{{ p.average || "—" }}</span
+                      >
+                    </div>
+                  </div>
+                </button>
+                <button v-else class="words-cover" @click="detail(p)">
+                  <Quote :size="26" :stroke-width="1.4" />
+                  <h3>{{ p.title }}</h3>
+                  <p>{{ p.body }}</p>
+                  <span class="words-label">文字片刻 / A NOTE TO REMEMBER</span>
+                </button>
+                <div class="moment-card-bottom">
+                  <div class="card-author">
+                    <span class="small-avatar">{{ p.author.slice(0, 1) }}</span
+                    ><span>{{ p.author }}</span>
+                  </div>
+                  <span>{{ date(p.created_at) }}</span
+                  ><button
+                    @click="detail(p)"
+                    :aria-label="'查看 ' + p.commentCount + ' 条评论'"
+                  >
+                    <MessageCircle :size="14" />{{ p.commentCount }}
+                  </button>
+                </div>
+                <div class="own-actions" v-if="view === 'mine'">
+                  <span>{{ p.status === "HIDDEN" ? "已下架" : "已发布" }}</span
+                  ><button v-if="p.status === 'PUBLISHED'" @click="publish(p)">
+                    <PencilLine :size="13" />编辑</button
+                  ><button class="danger" @click="removePost(p)">
+                    <Trash2 :size="13" />删除
+                  </button>
+                </div>
+              </article>
+            </div>
+            <div class="pagination" v-if="total > 12">
+              <button
+                :disabled="page === 1"
+                @click="
+                  page--;
+                  load(false);
+                  feedScroll();
+                "
+              >
+                <ChevronLeft :size="16" />上一页</button
+              ><span>{{ page }} / {{ Math.ceil(total / 12) }}</span
+              ><button
+                :disabled="page * 12 >= total"
+                @click="
+                  page++;
+                  load(false);
+                  feedScroll();
+                "
+              >
+                下一页<ChevronRight :size="16" />
+              </button>
+            </div>
+          </section>
+          <aside class="community-sidebar">
+            <section class="side-section">
+              <div class="side-heading">
+                <h2>本期主题</h2>
+                <span>OPEN CALL</span>
+              </div>
+              <button
+                class="topic-photo"
+                v-for="t in topics.slice(0, 1)"
+                :key="t.id"
+                @click="chooseTopic(t)"
+              >
+                <img src="/images/campus-sunset.png" alt="主题封面" />
+                <div>
+                  <h3>{{ t.title }}</h3>
+                  <p>{{ t.description }}</p>
+                  <span>一起记录 <ArrowUpRight :size="16" /></span>
+                </div>
+              </button>
+            </section>
+            <section class="side-section">
+              <div class="side-heading">
+                <h2>热门标签</h2>
+                <span>{{ tags.length }} 个话题</span>
+              </div>
+              <div class="popular-tags">
+                <button
+                  v-for="t in tags.slice(0, 10)"
+                  :key="t.name"
+                  @click="chooseTag(t.name)"
+                >
+                  # {{ t.name }}<small>{{ t.count }}</small>
+                </button>
+                <p v-if="!tags.length" class="muted">
+                  发布片刻，开启第一个话题。
+                </p>
+              </div>
+            </section>
+            <section class="side-section creator-note">
+              <span class="eyebrow">LIFE, THROUGH YOUR LENS</span>
+              <h2>生活的主角，<br />是正在记录的你。</h2>
+              <p>不必等一个特别的日子。<br />此刻，就值得被记住。</p>
+              <button class="outline-light" @click="publish()">
+                <PencilLine :size="17" />写下你的片刻
+              </button>
+            </section>
+            <div class="side-footer">
+              <b>片刻 MOMENT</b><span>留住日常，慢慢回看。</span
+              ><button @click="open('about')">关于片刻</button>
+            </div>
+          </aside>
         </div>
-        <form class="filters" @submit.prevent="load()">
-          <div class="search">
-            <Search :size="18" /><input
-              v-model="q"
-              placeholder="寻找片刻、文字或创作者…"
-              aria-label="搜索片刻"
-            /><button type="submit">搜索</button>
-          </div>
-          <div v-if="filters" class="filter-extra">
-            <label>开始日期<input type="date" v-model="from" /></label
-            ><label>结束日期<input type="date" v-model="to" /></label
-            ><select v-model="topic" @change="load()" aria-label="主题">
-              <option value="">所有主题</option>
-              <option v-for="t in topics" :value="t.id">
-                {{ t.title }}
-              </option></select
-            ><button
-              type="button"
-              @click="
-                q = '';
-                tag = '';
-                topic = '';
-                from = '';
-                to = '';
-                load();
-              "
-            >
-              重置
-            </button>
-          </div>
-        </form>
-        <div class="chips">
-          <button
-            :class="{ selected: !tag }"
-            @click="
-              tag = '';
-              load();
-            "
-          >
-            全部片刻</button
-          ><button
-            v-for="t in tags"
-            :key="t.name"
-            :class="{ selected: tag === t.name }"
-            @click="
-              tag = t.name;
-              load();
-            "
-          >
-            # {{ t.name }}
-          </button>
-        </div>
-        <div class="state" v-if="loading">正在寻找片刻…</div>
-        <div class="state error" v-else-if="error">
-          {{ error }}<button @click="load()">重新加载</button>
-        </div>
-        <div class="state" v-else-if="!posts.length">
-          <BookOpen />
-          <h3>这里还没有片刻</h3>
-          <p>试试其他筛选，或留下第一条记录。</p>
-          <button class="primary" @click="publish()">记录一个片刻</button>
-        </div>
-        <div class="post-grid" v-else>
-          <article class="post-card" v-for="p in posts" :key="p.id">
-            <button class="cover" v-if="p.media.length" @click="detail(p)">
+      </template>
+      <div v-if="modal === 'editor'" class="editor-landscape">
+        <div class="editor-layout">
+          <section class="editor-card">
+            <div class="editor-heading">
+              <div>
+                <button class="back-link" @click="closePage()">
+                  <ArrowLeft :size="17" />返回
+                </button>
+                <h1>{{ editor.id ? "编辑片刻" : "发布片刻" }}</h1>
+                <p>记录此刻的生活、心情与故事，让平凡的日常也值得被珍藏。</p>
+              </div>
+              <span v-if="draftSaved" class="draft-status"
+                >草稿已保存 {{ draftSaved }}</span
+              >
+            </div>
+            <form @submit.prevent="save">
+              <div
+                class="media-drop"
+                @dragover.prevent
+                @drop.prevent="dropFiles"
+              >
+                <div class="upload-previews">
+                  <div
+                    v-for="(m, i) in editor.media"
+                    :key="m.id"
+                    class="upload-preview"
+                  >
+                    <img
+                      v-if="m.type === 'image'"
+                      :src="mediaUrl(m)"
+                      alt="已上传图片"
+                    /><video v-else :src="mediaUrl(m)" controls /><button
+                      type="button"
+                      aria-label="移除媒体"
+                      @click="editor.media.splice(i, 1)"
+                    >
+                      <X :size="15" />
+                    </button>
+                  </div>
+                  <button
+                    class="add-media"
+                    type="button"
+                    :disabled="uploading || editor.media.length >= 9"
+                    @click="fileInput.click()"
+                  >
+                    <UploadCloud :size="28" /><span>{{
+                      uploading ? "正在上传…" : "添加照片 / 视频"
+                    }}</span
+                    ><small>支持拖拽上传</small>
+                  </button>
+                </div>
+                <input
+                  ref="fileInput"
+                  class="visually-hidden"
+                  type="file"
+                  accept="image/jpeg,image/png,video/mp4"
+                  multiple
+                  aria-label="选择图片或视频"
+                  @change="upload"
+                />
+                <p class="upload-hint">
+                  JPEG / PNG ≤10MB，MP4 ≤30MB · 最多 9 张图片或 1 段视频
+                </p>
+              </div>
+              <label class="form-field"
+                >标题 <span class="required">*</span
+                ><span class="input-counter"
+                  ><input
+                    v-model="editor.title"
+                    maxlength="60"
+                    required
+                    placeholder="为这段片刻起一个标题…"
+                  /><small>{{ editor.title.length }}/60</small></span
+                ></label
+              >
+              <label class="form-field"
+                >内容<span class="text-input-area">
+                  <textarea
+                    v-model="editor.body"
+                    maxlength="2000"
+                    rows="7"
+                    placeholder="写下此刻的记录、感受或故事…"
+                  /><small>{{ editor.body.length }}/2000</small></span
+                ></label
+              >
+              <div class="form-row">
+                <label class="form-field"
+                  >标签<input
+                    v-model="editor.tags"
+                    placeholder="校园，日常，旅行（最多 5 个）" /></label
+                ><label class="form-field"
+                  >参与主题<select v-model="editor.topicId">
+                    <option value="">自由记录</option>
+                    <option v-for="t in topics" :key="t.id" :value="t.id">
+                      {{ t.title }}
+                    </option>
+                  </select></label
+                >
+              </div>
+              <p v-if="error" role="alert" class="error">{{ error }}</p>
+              <div class="editor-bottom">
+                <span><Globe :size="18" />公开 <small>所有人可见</small></span>
+                <div>
+                  <button
+                    v-if="!editor.id"
+                    type="button"
+                    class="secondary"
+                    @click="saveDraft()"
+                  >
+                    <Save :size="16" />存为草稿</button
+                  ><button class="primary" :disabled="busy || uploading">
+                    <Send :size="17" />{{
+                      busy ? "保存中…" : editor.id ? "保存修改" : "发布"
+                    }}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </section>
+          <aside class="publish-sidebar">
+            <section class="tips-card">
+              <h2><PencilLine :size="20" />发布小贴士</h2>
+              <p
+                v-for="line in [
+                  '一个让你想起此刻的标题',
+                  '配上清晰的照片或视频',
+                  '写下真实的感受与故事',
+                  '添加合适的标签，方便被发现',
+                ]"
+                :key="line"
+              >
+                <Check :size="18" />{{ line }}
+              </p>
+            </section>
+            <section class="photo-quote">
               <img
-                v-if="p.media[0].type === 'image'"
-                :src="mediaUrl(p.media[0])"
-                alt="片刻影像"
-                loading="lazy"
+                src="/images/library-afternoon.png"
+                alt="阳光落在图书馆窗边的书桌"
+              />
+              <div>用影像，<br />留住生活的片刻。</div>
+            </section>
+          </aside>
+        </div>
+      </div>
+      <div class="detail-page" v-if="modal === 'detail' && selected">
+        <button class="back-link" @click="closePage()">
+          <ArrowLeft :size="19" />返回片刻广场
+        </button>
+        <div class="detail-layout">
+          <section class="gallery-column">
+            <div class="main-media" v-if="activeMedia">
+              <img
+                v-if="activeMedia.type === 'image'"
+                :src="mediaUrl(activeMedia)"
+                :alt="selected.title"
               /><video
                 v-else
-                :src="mediaUrl(p.media[0])"
-                preload="metadata"
-              /><span class="media-label">{{
-                p.media[0].type === "video"
-                  ? "视频片刻"
-                  : p.media.length + " 张影像"
-              }}</span>
-            </button>
-            <button
-              v-else
-              class="text-cover"
-              :class="'tone-' + (p.id % 3)"
-              @click="detail(p)"
-            >
-              <Aperture :size="28" /><span>{{ p.title }}</span
-              ><small>WORDS TO REMEMBER</small>
-            </button>
-            <div class="card-body">
-              <div class="card-tags">
-                <button
-                  v-for="t in p.tags"
+                :src="mediaUrl(activeMedia)"
+                controls
+                autoplay
+              /><template v-if="selected.media.length > 1"
+                ><button
+                  class="gallery-prev"
+                  aria-label="上一张图片"
                   @click="
-                    tag = t;
-                    load();
+                    mediaIndex =
+                      (mediaIndex - 1 + selected.media.length) %
+                      selected.media.length
                   "
                 >
-                  # {{ t }}</button
-                ><span v-if="p.status === 'HIDDEN'">已下架</span>
-              </div>
-              <button class="card-title" @click="detail(p)">
-                {{ p.title }}
+                  <ChevronLeft /></button
+                ><button
+                  class="gallery-next"
+                  aria-label="下一张图片"
+                  @click="mediaIndex = (mediaIndex + 1) % selected.media.length"
+                >
+                  <ChevronRight /></button
+                ><span class="gallery-count"
+                  >{{ mediaIndex + 1 }} / {{ selected.media.length }}</span
+                ></template
+              >
+            </div>
+            <div v-else class="reading-note">
+              <Quote :size="40" />
+              <p>{{ selected.body }}</p>
+              <small>A MOMENT IN WORDS</small>
+            </div>
+            <div class="gallery-thumbs" v-if="selected.media.length > 1">
+              <button
+                v-for="(m, i) in selected.media"
+                :key="m.id"
+                :class="{ active: mediaIndex === i }"
+                :aria-label="'查看第 ' + (i + 1) + ' 个媒体'"
+                @click="mediaIndex = i"
+              >
+                <img
+                  v-if="m.type === 'image'"
+                  :src="mediaUrl(m)"
+                  alt="缩略图"
+                /><Film v-else />
               </button>
-              <p>{{ p.body }}</p>
-              <div class="card-footer">
-                <span class="mini-avatar">{{ p.author.slice(0, 1) }}</span
-                ><b>{{ p.author }}</b
-                ><span>{{ date(p.created_at) }}</span>
+            </div>
+          </section>
+          <section class="story-column">
+            <div class="story-author">
+              <span class="avatar">{{ selected.author.slice(0, 1) }}</span>
+              <div>
+                <b>{{ selected.author }}</b
+                ><small>{{
+                  new Date(selected.created_at).toLocaleString("zh-CN", {
+                    year: "numeric",
+                    month: "2-digit",
+                    day: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })
+                }}</small>
               </div>
-              <div class="card-meta">
-                <span
-                  ><Star :size="14" />{{ p.average || "暂无评分"
-                  }}<small v-if="p.ratingCount"
-                    >({{ p.ratingCount }})</small
-                  ></span
-                ><span><MessageCircle :size="14" />{{ p.commentCount }}</span>
-                <div v-if="view === 'mine'">
-                  <button v-if="p.status === 'PUBLISHED'" @click="publish(p)">
-                    编辑</button
-                  ><button @click="removePost(p)">删除</button>
+              <div class="owner-menu" v-if="selected.user_id === user?.id">
+                <button
+                  aria-label="内容管理菜单"
+                  @click="ownerMenu = !ownerMenu"
+                >
+                  <MoreHorizontal />
+                </button>
+                <div v-if="ownerMenu">
+                  <button @click="publish(selected)">
+                    <PencilLine :size="17" />编辑</button
+                  ><button class="danger" @click="removePost(selected)">
+                    <Trash2 :size="17" />删除
+                  </button>
                 </div>
               </div>
             </div>
-          </article>
+            <h1>{{ selected.title }}</h1>
+            <p class="story-body">{{ selected.body }}</p>
+            <div class="story-tags">
+              <button
+                v-for="t in selected.tags"
+                :key="t"
+                @click="
+                  modal = '';
+                  view = 'discover';
+                  chooseTag(t);
+                "
+              >
+                # {{ t }}
+              </button>
+            </div>
+            <div class="rating-panel">
+              <div class="rating-summary">
+                <strong>{{ Number(selected.average).toFixed(1) }}</strong
+                ><span
+                  >/ 5<small>共 {{ selected.ratingCount }} 人评分</small></span
+                >
+              </div>
+              <div>
+                <div class="rating-stars" @mouseleave="hoverScore = 0">
+                  <button
+                    v-for="n in 5"
+                    :key="n"
+                    :aria-label="n + ' 分'"
+                    :disabled="busy || selected.user_id === user?.id"
+                    @mouseenter="hoverScore = n"
+                    @focus="hoverScore = n"
+                    @blur="hoverScore = 0"
+                    @click="rate(n)"
+                  >
+                    <Star
+                      :size="28"
+                      :fill="
+                        n <= (hoverScore || score) ? 'currentColor' : 'none'
+                      "
+                    />
+                  </button>
+                </div>
+                <small>{{
+                  selected.user_id === user?.id
+                    ? "自己的片刻不参与评分"
+                    : score
+                      ? "你的评分：" + score + " 分"
+                      : "点击星星为这个片刻评分"
+                }}</small>
+              </div>
+            </div>
+            <div class="comments-heading">
+              <h2>
+                评论 <span>({{ selected.commentCount }})</span>
+              </h2>
+            </div>
+            <div class="comment-list">
+              <div class="comment-row" v-for="c in comments" :key="c.id">
+                <span class="small-avatar">{{ c.author.slice(0, 1) }}</span>
+                <div class="comment-copy">
+                  <div>
+                    <b>{{ c.author }}</b
+                    ><span
+                      v-if="c.user_id === selected.user_id"
+                      class="author-badge"
+                      >作者</span
+                    ><small>{{ date(c.created_at) }}</small>
+                  </div>
+                  <p>{{ c.body }}</p>
+                </div>
+                <button
+                  v-if="c.user_id === user?.id || user?.role === 'ADMIN'"
+                  aria-label="删除评论"
+                  class="danger"
+                  @click="removeComment(c)"
+                >
+                  <Trash2 :size="15" />
+                </button>
+              </div>
+              <p v-if="!comments.length" class="no-comments">
+                还没有评论。留下第一句真诚的回应吧。
+              </p>
+              <p v-if="selected.commentCount > 50" class="muted">
+                当前展示最近 50 条评论。
+              </p>
+            </div>
+            <form
+              v-if="user"
+              class="comment-compose"
+              @submit.prevent="sendComment"
+            >
+              <input
+                v-model="comment"
+                maxlength="500"
+                required
+                aria-label="评论内容"
+                placeholder="写下你的评论…"
+              /><button class="primary" :disabled="busy">发表评论</button>
+            </form>
+            <button v-else class="primary" @click="open('auth')">
+              登录后发表评论
+            </button>
+          </section>
         </div>
-        <div class="pagination" v-if="total > 12">
-          <button
-            :disabled="page === 1"
-            @click="
-              page--;
-              load(false);
-            "
-          >
-            上一页</button
-          ><span>第 {{ page }} 页 / 共 {{ Math.ceil(total / 12) }} 页</span
-          ><button
-            :disabled="page * 12 >= total"
-            @click="
-              page++;
-              load(false);
-            "
-          >
-            下一页
-          </button>
-        </div>
-        <footer>片刻 MOMENT <span>让值得记住的，不止留在相册里。</span></footer>
       </div>
-      <div class="content" v-else>
+
+      <div
+        class="admin-content"
+        v-if="view === 'admin' && !['editor', 'detail'].includes(modal)"
+      >
         <div class="heading">
           <div>
             <div class="eyebrow">MOMENT STUDIO</div>
-            <h1>让社区，好好生长。</h1>
-            <p>看见每一次记录，也守护每一个片刻。</p>
+            <h1>社区管理工作台</h1>
+            <p>内容、用户与社区足迹，在这里清晰掌握。</p>
           </div>
           <ShieldCheck :size="38" />
         </div>
@@ -863,21 +1450,30 @@ onMounted(async () => {
         </template>
       </div>
     </main>
+    <footer class="site-footer">
+      <a href="#" @click.prevent="navigate('discover')">片刻 MOMENT</a
+      ><span>用影像与文字，留住属于我们的青春日常。</span
+      ><button @click="open('about')">关于片刻</button>
+    </footer>
   </div>
   <div class="toast" role="status" v-if="toast">{{ toast }}</div>
-  <div class="overlay" v-if="modal" @click.self="modal = ''">
+  <div
+    class="overlay"
+    v-if="['auth', 'password', 'about'].includes(modal)"
+    @click.self="modal = ''"
+  >
     <section
       class="dialog"
-      :class="{ wide: modal === 'detail' || modal === 'editor' }"
       role="dialog"
       aria-modal="true"
       :aria-label="
         modal === 'auth'
           ? '登录片刻'
-          : modal === 'editor'
-            ? '记录片刻'
-            : '片刻详情'
+          : modal === 'password'
+            ? '账号与安全'
+            : '关于片刻'
       "
+      @keydown.tab="trapFocus"
     >
       <button class="close" aria-label="关闭" @click="modal = ''"><X /></button>
       <template v-if="modal === 'auth'"
@@ -948,146 +1544,23 @@ onMounted(async () => {
           <button class="primary full" :disabled="busy">保存新密码</button>
         </form></template
       >
-      <template v-if="modal === 'editor'"
-        ><div class="eyebrow">CAPTURE THE ORDINARY</div>
-        <h2>{{ editor.id ? "再好好写一次" : "今天，想留下什么？" }}</h2>
-        <form @submit.prevent="save">
-          <label
-            >给片刻起个名字<input
-              v-model="editor.title"
-              maxlength="60"
-              required
-              placeholder="比如：下课以后，去看一场日落" /></label
-          ><label
-            >此刻的故事<textarea
-              v-model="editor.body"
-              maxlength="2000"
-              rows="5"
-              placeholder="不用写得很特别，真实就很好。"
-            />
-          </label>
-          <div class="upload-box">
-            <label
-              ><ImagePlus :size="22" /><span>{{
-                uploading ? "上传中…" : "添加图片或视频"
-              }}</span
-              ><small>JPEG / PNG ≤10MB · MP4 ≤30MB</small
-              ><input
-                class="file"
-                type="file"
-                multiple
-                accept="image/jpeg,image/png,video/mp4"
-                :disabled="uploading"
-                @change="upload"
-            /></label>
-          </div>
-          <div class="media-previews">
-            <div v-for="(m, i) in editor.media">
-              <img
-                v-if="m.type === 'image'"
-                :src="mediaUrl(m)"
-                alt="已上传图片"
-              /><video v-else :src="mediaUrl(m)" controls /><button
-                type="button"
-                @click="editor.media.splice(i, 1)"
-                aria-label="移除媒体"
-              >
-                <X :size="15" />
-              </button>
-            </div>
-          </div>
-          <div class="form-row">
-            <label
-              >标签<input
-                v-model="editor.tags"
-                placeholder="校园，光影（最多 5 个）" /></label
-            ><label
-              >参与主题<select v-model="editor.topicId">
-                <option value="">自由记录</option>
-                <option v-for="t in topics" :value="t.id">{{ t.title }}</option>
-              </select></label
-            >
-          </div>
-          <p class="error" v-if="error">{{ error }}</p>
-          <button class="primary full" :disabled="busy || uploading">
-            {{ busy ? "保存中…" : editor.id ? "保存修改" : "发布这个片刻" }}
-          </button>
-        </form></template
-      >
-      <template v-if="modal === 'detail' && selected"
-        ><div class="eyebrow">A MOMENT TO REMEMBER</div>
-        <h2>{{ selected.title }}</h2>
-        <div class="detail-by">
-          {{ selected.author }} · {{ date(selected.created_at) }}
-        </div>
-        <p class="detail-body">{{ selected.body }}</p>
-        <div class="detail-media">
-          <template v-for="m in selected.media"
-            ><img
-              v-if="m.type === 'image'"
-              :src="mediaUrl(m)"
-              alt="片刻影像" /><video v-else controls :src="mediaUrl(m)"
-          /></template>
-        </div>
-        <div class="card-tags">
-          <span v-for="t in selected.tags"># {{ t }}</span>
-        </div>
-        <section class="rating">
-          <div>
-            <b>给这个片刻打个分</b
-            ><small
-              >当前 {{ selected.average }} 分 ·
-              {{ selected.ratingCount }} 人评分</small
-            >
-          </div>
-          <div>
-            <button
-              v-for="n in 5"
-              :aria-label="n + ' 分'"
-              :disabled="busy || selected.user_id === user?.id"
-              @click="rate(n)"
-            >
-              <Star
-                :size="23"
-                :fill="n <= score ? '#da9e42' : 'none'"
-                :color="n <= score ? '#da9e42' : '#9a9c98'"
-              />
-            </button>
-          </div>
-        </section>
-        <h3>片刻回应 · {{ selected.commentCount }}</h3>
-        <form v-if="user" class="comment-form" @submit.prevent="sendComment">
-          <input
-            v-model="comment"
-            required
-            maxlength="500"
-            placeholder="说说让你有共鸣的地方…"
-          /><button class="primary" :disabled="busy">发送</button>
-        </form>
-        <button v-else class="plain" @click="open('auth')">
-          登录后，留下你的回应
-        </button>
-        <div class="comment" v-for="c in comments">
-          <div class="mini-avatar">{{ c.author.slice(0, 1) }}</div>
-          <div>
-            <b>{{ c.author }}</b>
-            <p>{{ c.body }}</p>
-            <small>{{ date(c.created_at) }}</small>
-          </div>
-          <button
-            v-if="c.user_id === user?.id || user?.role === 'ADMIN'"
-            @click="removeComment(c)"
-            aria-label="删除评论"
-          >
-            <Trash2 :size="15" />
-          </button>
-        </div>
-        <p class="tip" v-if="!comments.length">
-          还没有回应，做第一个认真看见的人。
+      <template v-if="modal === 'about'"
+        ><Camera class="dialog-icon" :size="32" /><span class="eyebrow"
+          >LIFE, THROUGH YOUR LENS</span
+        >
+        <h2>属于大学的，那些片刻。</h2>
+        <p>
+          片刻是一个记录与分享校园日常的地方。用照片、视频或文字留下你的生活，按标签和日期找回回忆，在评分与评论中遇见共鸣。
         </p>
-        <p v-if="selected.commentCount > 50" class="tip">
-          当前展示最近 50 条回应。
-        </p></template
+        <button
+          class="primary full"
+          @click="
+            modal = '';
+            publish();
+          "
+        >
+          留下我的片刻
+        </button></template
       >
     </section>
   </div>

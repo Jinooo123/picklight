@@ -389,3 +389,65 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
     assert.ok(wxml.includes("<view"));
   }
 });
+
+test("排序使用服务端全量评分与评论，详情恢复当前用户评分", async (t) => {
+  const { req, signup } = await fixture(t),
+    a = await signup("author"),
+    b = await signup("reader");
+  const p1 = (
+    await req("/posts", "POST", { ...post, title: "较早的片刻" }, a.token)
+  ).data;
+  const p2 = (
+    await req("/posts", "POST", { ...post, title: "较新的片刻" }, a.token)
+  ).data;
+  await req("/posts/" + p1.id + "/rating", "PUT", { score: 5 }, b.token);
+  await req(
+    "/posts/" + p1.id + "/comments",
+    "POST",
+    { body: "这张照片值得记住" },
+    b.token,
+  );
+  assert.equal((await req("/posts?sort=latest")).data.items[0].id, p2.id);
+  assert.equal((await req("/posts?sort=rating")).data.items[0].id, p1.id);
+  assert.equal((await req("/posts?sort=comments")).data.items[0].id, p1.id);
+  assert.equal((await req("/posts?sort=bad")).status, 400);
+  assert.equal(
+    (await req("/posts/" + p1.id, "GET", null, b.token)).data.myScore,
+    5,
+  );
+  assert.equal((await req("/posts/" + p1.id)).data.myScore, 0);
+});
+
+test("摄影示例导入幂等，保留既有记录及媒体访问治理", async (t) => {
+  const { req, signup, db, base } = await fixture(t);
+  await signup("demo");
+  await signup("river");
+  const { installDemoPhotos } = await import("./demo-photos.js");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const directory = mkdtempSync(path.join(os.tmpdir(), "moment-assets-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const added = installDemoPhotos(db, directory);
+  assert.equal(added, 5);
+  assert.equal(installDemoPhotos(db, directory), 0);
+  const listing = (await req("/posts")).data;
+  assert.equal(listing.total, 5);
+  assert.ok(
+    listing.items.every((p) => p.tags.includes("示例") && p.media.length === 1),
+  );
+});
+
+test("顶部关键词搜索覆盖标签，用户和权限边界保持不变", async (t) => {
+  const { req, signup } = await fixture(t),
+    a = await signup("author");
+  await req(
+    "/posts",
+    "POST",
+    { ...post, title: "无关标题", body: "一段普通记录", tags: ["独特标签"] },
+    a.token,
+  );
+  assert.equal(
+    (await req("/posts?q=" + encodeURIComponent("独特标签"))).data.total,
+    1,
+  );
+  assert.equal((await req("/posts?q=not-found")).data.total, 0);
+});
