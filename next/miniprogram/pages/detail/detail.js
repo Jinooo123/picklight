@@ -1,4 +1,5 @@
 const a = require("../../api");
+const { readCommentWindow } = require("../../comment-pages");
 const pendingRatings = new Map();
 function nextRatingSequence() {
   const previous = wx.getStorageSync("moment-rating-sequence");
@@ -32,6 +33,7 @@ Page({
     body: "",
     score: 0,
     error: "",
+    unavailable: false,
     page: 1,
     total: 0,
     busy: false,
@@ -50,8 +52,7 @@ Page({
     this.readVersion = (this.readVersion || 0) + 1;
   },
   onShow() {
-    const u = wx.getStorageSync("moment-user");
-    this.setData({ userId: u ? u.id : null, role: u ? u.role : "" });
+    this.syncSession();
     if (this.refreshOnShow) {
       this.refreshOnShow = false;
       this.hasMoreComments = false;
@@ -59,11 +60,42 @@ Page({
       return this.load();
     }
   },
+  syncSession() {
+    const token = wx.getStorageSync("moment-token") || "";
+    const user = token && wx.getStorageSync("moment-user");
+    const userId = user ? user.id : null;
+    const switchedAccount = this.data.userId !== null && this.data.userId !== userId;
+    const changes = { userId, role: user ? user.role : "" };
+    if (switchedAccount) {
+      changes.body = "";
+      changes.score = 0;
+      this.commentRequestId = null;
+      this.draftRevision = (this.draftRevision || 0) + 1;
+      this.savedRating = null;
+    }
+    if (this.sessionToken !== token) changes.busy = false;
+    this.sessionToken = token;
+    this.setData(changes);
+    return switchedAccount;
+  },
+  currentSession(token) {
+    return !this.unloaded && token === wx.getStorageSync("moment-token");
+  },
   canInteract() {
-    return a.login() && !this.data.busy;
+    const switched = this.syncSession();
+    return a.login() && !switched && !this.data.busy;
   },
   notifyHome(name, details) {
     this.getOpenerEventChannel?.()?.emit?.(name, details);
+  },
+  goHome() {
+    if (getCurrentPages().length > 1) wx.navigateBack();
+    else wx.switchTab({ url: "/pages/home/home" });
+  },
+  previewImage(e) {
+    const urls = (this.data.post?.media || []).filter(item => item.type === "image").map(item => item.url);
+    const current = e.currentTarget.dataset.url;
+    if (urls.includes(current)) wx.previewImage({ current, urls });
   },
   showPost(post) {
     this.setData({ post, score: post.myScore });
@@ -75,7 +107,7 @@ Page({
     this.readVersion = (this.readVersion || 0) + 1;
     this.readingComments = false;
     this.hasMoreComments = false;
-    this.setData({ post: null, comments: [], total: 0, page: 1, score: 0, error: error.message });
+    this.setData({ post: null, comments: [], total: 0, page: 1, score: 0, unavailable: true, error: error.message });
     this.notifyHome("postUnavailable", { id: Number(this.id) });
     return true;
   },
@@ -84,7 +116,7 @@ Page({
     const savedRating = this.savedRating;
     this.readVersion = version;
     this.readingComments = true;
-    if (this.data.error) this.setData({ error: "" });
+    if (this.data.error) this.setData({ error: "", unavailable: false });
     try {
       const p = await a.request("/posts/" + this.id);
       if (this.readVersion !== version) return;
@@ -92,35 +124,29 @@ Page({
       // 此次 GET 发出后确认的评分比返回的评分快照更新。
       if (this.savedRating !== savedRating) Object.assign(post, this.savedRating);
       this.showPost(post);
-      const c = await a.request("/posts/" + this.id + "/comments");
-      if (this.readVersion !== version) return;
-      this.hasMoreComments = c.page * c.pageSize < c.total;
-      this.setData({
-        comments: c.items,
-        total: c.total,
-        page: c.page,
-        error: "",
-      });
+      await this.readComments(1, version);
     } catch (e) {
       if (this.readVersion === version && !this.handleUnavailable(e)) this.setData({ error: e.message });
     } finally {
       if (this.readVersion === version) this.readingComments = false;
     }
   },
+  async readComments(page, version) {
+    const result = await readCommentWindow(
+      a.request, this.id, page, this.data.comments, this.commentOrderVersion,
+      () => this.readVersion === version,
+    );
+    if (!result || this.readVersion !== version) return;
+    this.commentOrderVersion = result.orderVersion;
+    this.hasMoreComments = result.hasMore;
+    this.setData({ comments: result.items, total: result.total, page: result.page, error: "" });
+  },
   async onReachBottom() {
     if (this.readingComments || !this.hasMoreComments || this.data.error) return;
     const version = this.readVersion;
     this.readingComments = true;
     try {
-      const c = await a.request("/posts/" + this.id + "/comments?page=" + (this.data.page + 1));
-      if (this.readVersion !== version) return;
-      const seen = new Set(this.data.comments.map(comment => comment.id));
-      this.hasMoreComments = c.page * c.pageSize < c.total;
-      this.setData({
-        comments: this.data.comments.concat(c.items.filter(comment => !seen.has(comment.id))),
-        page: c.page,
-        total: c.total,
-      });
+      await this.readComments(this.data.page + 1, version);
     } catch (e) {
       if (this.readVersion === version && !this.handleUnavailable(e)) a.report(e);
     } finally {
@@ -187,11 +213,12 @@ Page({
       if (!this.handleUnavailable(e) && !this.unloaded) a.report(e);
     } finally {
       if (pendingRatings.get(key) === sequence) pendingRatings.delete(key);
-      if (!this.unloaded) this.setData({ busy: false });
+      if (this.currentSession(token)) this.setData({ busy: false });
     }
   },
   async send() {
     if (!this.canInteract()) return;
+    const token = this.sessionToken;
     const draftRevision = this.draftRevision;
     const body = this.data.body.trim();
     if (!body || Array.from(body.normalize("NFKC")).length > 500) {
@@ -204,23 +231,30 @@ Page({
       if (!this.commentRequestId)
         this.commentRequestId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
       await a.request("/posts/" + this.id + "/comments", "POST", { body, requestId: this.commentRequestId });
+      if (!this.currentSession(token)) {
+        this.notifyHome("engagementChanged", { id: Number(this.id) });
+        return;
+      }
       if (this.draftRevision === draftRevision) {
         this.commentRequestId = null;
         this.setData({ body: "" });
       }
       await this.load();
     } catch (e) {
-      if (!this.handleUnavailable(e)) a.report(e);
+      if (this.currentSession(token) && !this.handleUnavailable(e)) a.report(e);
     } finally {
-      this.setData({ busy: false });
+      if (this.currentSession(token)) this.setData({ busy: false });
     }
   },
   async remove(e) {
+    if (!this.canInteract()) return;
+    const token = this.sessionToken;
     try {
       await a.request("/comments/" + e.currentTarget.dataset.id, "DELETE");
-      await this.load();
+      if (this.currentSession(token)) await this.load();
+      else this.notifyHome("engagementChanged", { id: Number(this.id) });
     } catch (e) {
-      a.report(e);
+      if (this.currentSession(token)) a.report(e);
     }
   },
 });

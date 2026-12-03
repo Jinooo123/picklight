@@ -9,6 +9,7 @@ import {
   nextTick,
 } from "vue";
 import { nextRatingSequence } from "./rating-sequence.js";
+import { readCommentWindow } from "../../miniprogram/comment-pages.js";
 import {
   Aperture,
   Compass,
@@ -56,30 +57,35 @@ const user = ref(null),
   modal = ref(""),
   dialog = ref(""),
   authRequest = shallowRef(null),
+  sessionCheck = shallowRef(null),
   busy = ref(false),
   loading = ref(false),
+  feedLoading = ref(true),
   error = ref(""),
   toast = ref(""),
   posts = ref([]),
   topics = ref([]),
   tags = ref([]),
   total = ref(0),
+  feedTotal = ref(0),
   page = ref(1),
-  q = ref(""),
-  tag = ref(""),
-  topic = ref(""),
-  from = ref(""),
-  to = ref(""),
+  searchInput = ref(""),
+  criteria = ref(emptyCriteria()),
+  feedError = ref(""),
+  optionsError = ref(""),
   filters = ref(false),
   selected = ref(null),
   comments = ref([]),
+  nextCommentsPage = ref(null),
+  readingComments = ref(false),
+  commentsError = ref(""),
   comment = ref(""),
   score = ref(0),
   stats = ref(null),
   adminRows = ref([]),
   audit = ref([]),
   searchAdmin = ref(""),
-  uploading = ref(false);
+  uploadRequest = shallowRef(null);
 const authForm = ref({ username: "", password: "", nickname: "" }),
   register = ref(false),
   password = ref({ oldPassword: "", password: "" }),
@@ -95,24 +101,37 @@ const mediaIndex = ref(0),
   accountMenu = ref(false),
   ownerMenu = ref(false),
   hoverScore = ref(0),
+  pendingScore = ref(0),
   draftSaved = ref(""),
   fileInput = ref(null),
   sort = ref("latest");
+const pageSize = 10;
+let feedRevision = 0;
+function emptyCriteria() {
+  return { q: "", tags: [], topic: "", from: "", to: "" };
+}
+const invalidDateRange = computed(() => {
+  const { from, to } = criteria.value;
+  return Boolean(from && to && from > to);
+});
+const activeConditions = computed(() => {
+  const { q, from, to, topic, tags } = criteria.value;
+  const conditions = [];
+  if (q) conditions.push({ field: "q", label: "关键词 " + q });
+  if (from) conditions.push({ field: "from", label: "从 " + from });
+  if (to) conditions.push({ field: "to", label: "至 " + to });
+  if (topic) {
+    const name = topics.value.find(t => String(t.id) === topic)?.title;
+    conditions.push({ field: "topic", label: "主题 " + (name || topic) });
+  }
+  return conditions.concat(tags.map(value => ({ field: "tag", value, label: "# " + value })));
+});
 let commentAttempt;
 let detailRevision = 0;
-const categoryTags = computed(() =>
-  [
-    ...new Set([
-      ...tags.value.map((t) => t.name),
-      "校园",
-      "学习",
-      "日常",
-      "旅行",
-      "美食",
-      "运动",
-    ]),
-  ].slice(0, 9),
-);
+let commentsRevision = 0;
+let commentOrderVersion;
+let feedPosition = 0;
+const categoryTags = computed(() => tags.value.map(t => t.name));
 const activeMedia = computed(() => selected.value?.media[mediaIndex.value]);
 const isWorkspace = computed(
   () => view.value === "admin" || ["editor", "detail"].includes(modal.value),
@@ -125,19 +144,68 @@ function feedScroll() {
   );
 }
 function chooseTag(value) {
-  tag.value = value;
+  const selected = criteria.value.tags;
+  if (!value) criteria.value.tags = [];
+  else if (selected.includes(value)) criteria.value.tags = selected.filter(tag => tag !== value);
+  else criteria.value.tags = [...selected, value];
+  load();
+  feedScroll();
+}
+function clearCriteria() {
+  searchInput.value = "";
+  criteria.value = emptyCriteria();
+}
+function resetFilters() {
+  clearCriteria();
+  return load();
+}
+function removeCondition({ field, value }) {
+  if (field === "tag") {
+    criteria.value.tags = criteria.value.tags.filter(tag => tag !== value);
+  } else {
+    criteria.value[field] = "";
+    if (field === "q") searchInput.value = "";
+  }
+  return load();
+}
+function submitSearch(discover = false) {
+  if (discover) {
+    view.value = "discover";
+    modal.value = "";
+    if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+    feedScroll();
+  }
+  criteria.value.q = searchInput.value.trim();
+  return load();
+}
+function discoverTag(value) {
+  modal.value = "";
+  view.value = "discover";
+  if (!criteria.value.tags.includes(value)) criteria.value.tags.push(value);
   load();
   feedScroll();
 }
 function chooseTopic(t) {
-  topic.value = String(t.id);
+  criteria.value.topic = String(t.id);
   load();
   feedScroll();
 }
 function closePage() {
+  const returningToFeed = modal.value === "detail";
+  const position = returningToFeed ? feedPosition : 0;
+  if (dialog.value === "rating") closeDialog();
   modal.value = "";
   ownerMenu.value = false;
-  window.scrollTo({ top: 0, behavior: "instant" });
+  nextTick(() => window.scrollTo({ top: position, behavior: "instant" }));
+  if (returningToFeed) return load(false, { background: true });
+}
+function closeUnavailableDetail(id) {
+  if (posts.value.some(post => post.id === id)) {
+    posts.value = posts.value.filter(post => post.id !== id);
+    feedTotal.value--;
+  }
+  if (modal.value === "detail") return closePage();
+  return load(false, { background: true });
 }
 function saveDraft() {
   localStorage.setItem(
@@ -159,10 +227,6 @@ function restoreDraft() {
   } catch {
     /* 旧草稿无效时使用空表单 */
   }
-}
-async function dropFiles(e) {
-  if (uploading.value) return;
-  await upload({ target: { files: e.dataTransfer.files, value: "" } });
 }
 function trapFocus(e) {
   const items = [
@@ -191,13 +255,21 @@ watch(
     document.body.style.overflow = value ? "hidden" : "";
     if (value) {
       await nextTick();
-      document.querySelector(".dialog input")?.focus();
+      document.querySelector(value === "rating" ? ".rating-cancel" : ".dialog input")?.focus();
     }
   },
 );
+function cancelUpload() {
+  uploadRequest.value?.abort();
+  uploadRequest.value = null;
+}
+// 离开编辑器、切换草稿或身份时，立即停止这一批文件。
+watch([modal, editor, token], cancelUpload, { flush: "sync" });
 onMounted(() => window.addEventListener("keydown", escapeKey));
 onBeforeUnmount(() => {
+  cancelUpload();
   authRequest.value?.abort();
+  window.removeEventListener("online", retrySession);
   window.removeEventListener("keydown", escapeKey);
   document.body.style.overflow = "";
 });
@@ -216,29 +288,64 @@ const chartMax = computed(() =>
 async function api(url, options = {}) {
   const requestToken = token.value;
   const form = options.body instanceof FormData;
-  const r = await fetch("/api" + url, {
-    ...options,
-    headers: {
-      ...(form ? {} : { "Content-Type": "application/json" }),
-      ...(requestToken ? { Authorization: "Bearer " + requestToken } : {}),
-      ...options.headers,
-    },
-    body: options.body
-      ? form
-        ? options.body
-        : JSON.stringify(options.body)
-      : undefined,
-  });
-  const b = await r.json();
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (options.signal?.aborted) abort();
+  else options.signal?.addEventListener("abort", abort, { once: true });
+  const timeout = setTimeout(abort, form ? 60000 : 15000);
+  let r, b;
+  try {
+    r = await fetch("/api" + url, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        ...(form ? {} : { "Content-Type": "application/json" }),
+        ...(requestToken ? { Authorization: "Bearer " + requestToken } : {}),
+        ...options.headers,
+      },
+      body: form ? options.body : JSON.stringify(options.body),
+    });
+    if (r.status < 500) b = await r.json();
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    let message = "连接失败，请检查服务地址与网络";
+    if (controller.signal.aborted) message = "请求超时，请重试";
+    else if (error instanceof SyntaxError) message = "服务响应异常，请稍后重试";
+    throw Object.assign(new Error(message), { transportFailure: true });
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", abort);
+  }
+  if (r.status >= 500) throw Object.assign(new Error("服务暂不可用，请稍后重试"), { status: r.status });
   if (!r.ok) {
-    if (r.status === 401 && requestToken && token.value === requestToken && !options.signal?.aborted) {
-      user.value = null;
-      token.value = "";
-      if (localStorage.getItem("moment-token") === requestToken) localStorage.removeItem("moment-token");
+    if (r.status === 401 && requestToken && token.value === requestToken && !url.startsWith("/auth/") && !options.signal?.aborted) {
+      forgetSession(requestToken);
+      if (dialog.value !== "auth") open("auth");
     }
     throw Object.assign(new Error(b.message || "请求失败"), { status: r.status });
   }
   return b.data;
+}
+function forgetSession(previousToken) {
+  if (previousToken !== token.value) return;
+  token.value = "";
+  user.value = null;
+  clearCredentialForms();
+  if (localStorage.getItem("moment-token") === previousToken) localStorage.removeItem("moment-token");
+  if (view.value === "mine") {
+    ++feedRevision;
+    posts.value = [];
+    feedTotal.value = 0;
+    feedLoading.value = false;
+  }
+  if (modal.value === "editor") closePage();
+  pendingScore.value = 0;
+  score.value = 0;
+  comment.value = "";
+  commentAttempt = null;
+  stats.value = null;
+  adminRows.value = [];
+  audit.value = [];
 }
 function notice(t) {
   toast.value = t;
@@ -259,10 +366,12 @@ async function action(fn) {
 }
 function open(name) {
   error.value = "";
-  if (["auth", "password", "about"].includes(name)) dialog.value = name;
+  if (["auth", "password", "about", "rating"].includes(name)) dialog.value = name;
   else modal.value = name;
 }
 function closeDialog() {
+  if (dialog.value === "auth" || dialog.value === "password") clearCredentialForms();
+  pendingScore.value = 0;
   authRequest.value?.abort();
   authRequest.value = null;
   dialog.value = "";
@@ -273,38 +382,84 @@ async function dismissDialog() {
   closeDialog();
   if (id) await refreshDetail(id, true);
 }
-function needLogin() {
+function clearCredentialForms() {
+  authForm.value = { username: "", password: "", nickname: "" };
+  password.value = { oldPassword: "", password: "" };
+  register.value = false;
+}
+async function verifySession({ quiet = false } = {}) {
+  if (!token.value || user.value) return Boolean(user.value);
+  if (sessionCheck.value) return sessionCheck.value;
+  const previousToken = token.value;
+  const check = api("/me").then(me => {
+    if (token.value !== previousToken) return false;
+    user.value = me;
+    return true;
+  }).catch(error => {
+    if (!quiet && token.value === previousToken && error.status !== 401) notice(error.message);
+    return false;
+  });
+  sessionCheck.value = check;
+  try {
+    return await check;
+  } finally {
+    if (sessionCheck.value === check) sessionCheck.value = null;
+  }
+}
+async function retrySession() {
+  if (!token.value || user.value) return;
+  if (await verifySession() && view.value === "admin" && user.value?.role === "ADMIN") await loadAdmin();
+}
+async function needLogin() {
   if (user.value) return true;
+  if (token.value) {
+    const sourceView = view.value;
+    const sourceModal = modal.value;
+    return await verifySession() && view.value === sourceView && modal.value === sourceModal;
+  }
   open("auth");
   return false;
 }
-async function load(reset = true) {
+async function load(reset = true, { background = false } = {}) {
+  const revision = ++feedRevision;
   if (reset) page.value = 1;
-  loading.value = true;
-  error.value = "";
+  if (invalidDateRange.value) {
+    posts.value = [];
+    feedTotal.value = 0;
+    feedLoading.value = false;
+    return;
+  }
+  const silent = background && !feedLoading.value && !feedError.value;
+  if (!silent) feedLoading.value = true;
+  feedError.value = "";
   try {
+    const { q, topic, from, to, tags } = criteria.value;
     const params = new URLSearchParams({
       page: String(page.value),
+      pageSize: String(pageSize),
       sort: sort.value,
-      q: q.value,
-      tag: tag.value,
-      topic: topic.value,
-      from: from.value,
-      to: to.value,
+      q, topic, from, to,
     });
+    for (const tag of tags) params.append("tag", tag);
     const b = await api(
       (view.value === "mine" ? "/me/posts" : "/posts") + "?" + params,
     );
+    if (revision !== feedRevision) return;
+    const lastPage = Math.max(1, Math.ceil(b.total / pageSize));
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return load(false, { background });
+    }
     posts.value = b.items;
-    total.value = b.total;
+    feedTotal.value = b.total;
   } catch (e) {
-    error.value = e.message;
+    if (revision === feedRevision && !silent) feedError.value = e.message;
   } finally {
-    loading.value = false;
+    if (revision === feedRevision) feedLoading.value = false;
   }
 }
 async function navigate(v) {
-  if (v === "mine" && !needLogin()) return;
+  if (v === "mine" && !(await needLogin())) return;
   modal.value = "";
   accountMenu.value = false;
   ownerMenu.value = false;
@@ -312,10 +467,10 @@ async function navigate(v) {
   view.value = v;
   location.hash = v === "admin" ? "admin" : "";
   page.value = 1;
-  q.value = "";
-  tag.value = "";
-  topic.value = "";
+  clearCriteria();
   if (v === "admin") {
+    ++feedRevision;
+    feedLoading.value = false;
     if (user.value?.role === "ADMIN") await loadAdmin();
   } else await load();
 }
@@ -344,23 +499,29 @@ async function login() {
   closeDialog();
   notice("欢迎来到片刻");
   if (modal.value === "detail") {
-    await refreshDetail(selected.value.id, true);
+    const detailReady = refreshDetail(selected.value.id, true);
+    if (view.value === "mine") await load(false);
+    await detailReady;
   } else if (view.value === "admin") {
     if (session.user.role === "ADMIN") await loadAdmin();
     else await navigate("discover");
-  }
+  } else if (view.value === "mine") await load();
 }
 async function logout() {
   await action(async () => {
-    await api("/auth/logout", { method: "POST" });
-    token.value = "";
-    user.value = null;
-    localStorage.removeItem("moment-token");
+    const previousToken = token.value;
+    try {
+      await api("/auth/logout", { method: "POST" });
+    } catch (error) {
+      if (error.status !== 401) throw error;
+    }
+    if (previousToken !== token.value) return;
+    forgetSession(previousToken);
     await navigate("discover");
   });
 }
-function publish(p) {
-  if (!needLogin()) return;
+async function publish(p) {
+  if (!(await needLogin())) return;
   editor.value = p
     ? {
         ...p,
@@ -372,7 +533,7 @@ function publish(p) {
         title: "",
         body: "",
         tags: "",
-        topicId: topic.value || "",
+        topicId: criteria.value.topic || "",
         media: [],
         id: null,
       };
@@ -382,23 +543,28 @@ function publish(p) {
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 async function upload(e) {
-  if (uploading.value) return;
-  uploading.value = true;
+  if (uploadRequest.value || !token.value || modal.value !== "editor") return;
+  const files = Array.from(e.dataTransfer?.files ?? e.target.files);
+  if (!e.dataTransfer) e.target.value = "";
+  const draft = editor.value;
+  const request = new AbortController();
+  uploadRequest.value = request;
   try {
-    for (const file of [...e.target.files]) {
-      if (editor.value.media.length >= 9) throw Error("最多 9 个媒体文件");
+    for (const file of files) {
+      if (draft.media.length >= 9) throw Error("最多 9 个媒体文件");
       const data = new FormData();
       data.append("file", file);
-      editor.value.media.push(
-        await api("/media", { method: "POST", body: data }),
-      );
+      const media = await api("/media", { method: "POST", body: data, signal: request.signal });
+      if (request.signal.aborted) return;
+      draft.media.push(media);
     }
   } catch (e) {
-    error.value = e.message;
-    notice(e.message);
+    if (!request.signal.aborted) {
+      error.value = e.message;
+      notice(e.message);
+    }
   } finally {
-    uploading.value = false;
-    e.target.value = "";
+    if (uploadRequest.value === request) uploadRequest.value = null;
   }
 }
 async function save() {
@@ -423,58 +589,147 @@ async function save() {
 }
 async function detail(p) {
   await action(async () => {
+    const source = feedRevision;
+    const session = token.value;
+    const current = () => source === feedRevision && session === token.value && !modal.value && !dialog.value;
+    let post;
+    try {
+      post = await api("/posts/" + p.id);
+    } catch (error) {
+      if (!current()) return;
+      if (error.status === 404) await closeUnavailableDetail(p.id);
+      throw error;
+    }
+    if (!current()) return;
     detailRevision++;
-    selected.value = await api("/posts/" + p.id);
-    comments.value = (
-      await api("/posts/" + p.id + "/comments?pageSize=50")
-    ).items;
-    score.value = selected.value.myScore || 0;
+    feedPosition = window.scrollY;
+    selected.value = post;
+    score.value = post.myScore || 0;
+    hoverScore.value = 0;
+    comments.value = [];
+    nextCommentsPage.value = null;
     mediaIndex.value = 0;
     ownerMenu.value = false;
     commentAttempt = null;
     comment.value = "";
     open("detail");
+    await nextTick();
     window.scrollTo({ top: 0, behavior: "instant" });
+    await readComments();
   });
+}
+async function readComments(pageNumber = 1) {
+  const id = selected.value.id;
+  const revision = ++commentsRevision;
+  const session = token.value;
+  const current = () => revision === commentsRevision && token.value === session &&
+    modal.value === "detail" && selected.value?.id === id;
+  commentsError.value = "";
+  readingComments.value = true;
+  try {
+    const result = await readCommentWindow(api, id, pageNumber, comments.value, commentOrderVersion, current);
+    if (!result || !current()) return;
+    commentOrderVersion = result.orderVersion;
+    comments.value = result.items;
+    selected.value.commentCount = result.total;
+    nextCommentsPage.value = result.hasMore ? result.page + 1 : null;
+  } catch (e) {
+    if (!current()) return;
+    if (e.status === 404) {
+      await closeUnavailableDetail(id);
+      notice(e.message);
+    } else {
+      commentsError.value = e.message;
+      nextCommentsPage.value = pageNumber;
+    }
+  } finally {
+    if (revision === commentsRevision) readingComments.value = false;
+  }
 }
 async function refreshDetail(id, reloadComments = false) {
   const revision = ++detailRevision;
+  const initialCommentsRevision = commentsRevision;
   const session = token.value;
   const isCurrent = () => revision === detailRevision && session === token.value &&
     modal.value === "detail" && selected.value?.id === id;
   try {
     const post = await api("/posts/" + id);
-    const responses = reloadComments ? await api("/posts/" + id + "/comments?pageSize=50") : null;
     if (isCurrent()) {
+      if (initialCommentsRevision !== commentsRevision) post.commentCount = selected.value.commentCount;
       selected.value = post;
-      if (responses) comments.value = responses.items;
       score.value = post.myScore || 0;
+      if (reloadComments && initialCommentsRevision === commentsRevision) await readComments();
     }
   } catch (e) {
     if (!isCurrent()) return;
     if (e.status === 404) {
-      closePage();
-      await load(false);
+      await closeUnavailableDetail(id);
     }
     notice(e.message);
   }
 }
-async function rate(n) {
-  if (!needLogin()) return;
+async function chooseRating(n) {
+  const id = selected.value?.id;
+  if (!(await needLogin()) || busy.value || modal.value !== "detail" ||
+      selected.value?.id !== id || selected.value.user_id === user.value?.id) return;
+  pendingScore.value = n;
+  open("rating");
+}
+async function writeInteraction(id, path, options) {
+  const session = token.value;
+  try {
+    return await api(path, options);
+  } catch (error) {
+    if (error.status === 404 && session === token.value &&
+        modal.value === "detail" && selected.value?.id === id) {
+      await refreshDetail(id, true);
+    }
+    throw error;
+  }
+}
+async function saveRating(id, score, sequence, session) {
+  const write = () => writeInteraction(id, "/posts/" + id + "/rating", {
+    method: "PUT",
+    body: { score, sequence },
+  });
+  try {
+    return await write();
+  } catch (error) {
+    if (!error.transportFailure || token.value !== session) throw error;
+  }
+  // 两次尝试使用同一序号，首次响应丢失也只写一次。
+  try {
+    return await write();
+  } catch (error) {
+    if (token.value !== session || error.status === 404) throw error;
+  }
+  try {
+    return await writeInteraction(id, "/posts/" + id);
+  } catch (error) {
+    if (token.value !== session || error.status === 404) throw error;
+    throw new Error("评分结果未确认，请刷新详情或重新评分");
+  }
+}
+async function rate() {
+  if (dialog.value !== "rating" || !pendingScore.value) return;
+  const n = pendingScore.value;
+  const id = selected.value.id;
+  const session = token.value;
+  closeDialog();
+  if (!(await needLogin()) || token.value !== session) return;
   await action(async () => {
     detailRevision++;
-    const id = selected.value.id;
     const sequence = await nextRatingSequence();
-    const saved = await api("/posts/" + id + "/rating", {
-      method: "PUT",
-      body: { score: n, sequence },
-    });
+    if (session !== token.value) return;
+    const saved = await saveRating(id, n, sequence, session);
+    if (session !== token.value) return;
     if (modal.value === "detail" && selected.value?.id === id) {
-      selected.value = saved;
+      selected.value.average = saved.average;
+      selected.value.ratingCount = saved.ratingCount;
       score.value = saved.myScore || 0;
     }
-    notice("评分已保存");
-    await load(false);
+    notice(saved.myScore === n ? "评分已保存" : "已刷新当前评分，如需修改请重新评分");
+    if (view.value !== "admin") await load(false, { background: true });
     if (modal.value === "detail" && selected.value?.id === id) await refreshDetail(id);
   });
 }
@@ -482,29 +737,34 @@ async function sendComment() {
   await action(async () => {
     const body = comment.value.trim();
     if (!body || Array.from(body.normalize("NFKC")).length > 500) throw Error("请填写 1-500 字内容");
-    const route = "/posts/" + selected.value.id + "/comments";
+    const id = selected.value.id;
+    const session = token.value;
     if (!commentAttempt) commentAttempt = crypto.getRandomValues(new Uint32Array(4)).join("-");
     const requestId = commentAttempt;
-    await api(route, {
+    await writeInteraction(id, "/posts/" + id + "/comments", {
       method: "POST",
       body: { body, requestId },
     });
-    if (commentAttempt === requestId) {
-      commentAttempt = null;
-      comment.value = "";
+    if (modal.value === "detail" && selected.value?.id === id && token.value === session) {
+      if (commentAttempt === requestId) {
+        commentAttempt = null;
+        comment.value = "";
+      }
+      await readComments();
     }
-    const result = await api(route + "?pageSize=50");
-    comments.value = result.items;
-    selected.value.commentCount = result.total;
-    await load(false);
+    if (view.value !== "admin") await load(false, { background: true });
   });
 }
 async function removeComment(c) {
   await action(async () => {
-    await api("/comments/" + c.id, { method: "DELETE" });
-    comments.value = comments.value.filter((x) => x.id !== c.id);
-    selected.value.commentCount--;
-    await load(false);
+    const id = selected.value.id;
+    const session = token.value;
+    await writeInteraction(id, "/comments/" + c.id, { method: "DELETE" });
+    if (modal.value === "detail" && selected.value?.id === id && token.value === session) {
+      comments.value = comments.value.filter(item => item.id !== c.id);
+      await readComments();
+    }
+    if (view.value !== "admin") await load(false, { background: true });
   });
 }
 async function removePost(p) {
@@ -518,10 +778,10 @@ async function removePost(p) {
 }
 async function changePassword() {
   await action(async () => {
+    const previousToken = token.value;
     await api("/me/password", { method: "PUT", body: password.value });
-    token.value = "";
-    user.value = null;
-    localStorage.removeItem("moment-token");
+    if (token.value !== previousToken) return;
+    forgetSession(previousToken);
     open("auth");
     notice("密码已修改，请重新登录");
   });
@@ -569,6 +829,7 @@ async function moderate(row, status) {
 }
 function date(s) {
   return new Date(s).toLocaleDateString("zh-CN", {
+    timeZone: "Asia/Shanghai",
     month: "long",
     day: "numeric",
   });
@@ -576,24 +837,24 @@ function date(s) {
 function mediaUrl(m) {
   return m.url + (m.url.startsWith("/uploads/") ? "?token=" + token.value : "");
 }
-onMounted(async () => {
+async function loadFilterOptions() {
+  optionsError.value = "";
   try {
-    if (token.value) user.value = await api("/me");
-  } catch {
-    token.value = "";
-    localStorage.removeItem("moment-token");
-  }
-  try {
-    [topics.value, tags.value] = await Promise.all([
-      api("/topics"),
-      api("/tags"),
-    ]);
-    if (view.value === "admin" && user.value?.role === "ADMIN")
-      await loadAdmin();
-    else await load();
+    const [feedTopics, feedTags] = await Promise.all([api("/topics"), api("/tags")]);
+    topics.value = feedTopics;
+    tags.value = feedTags;
   } catch (e) {
-    error.value = e.message;
+    optionsError.value = e.message;
   }
+}
+onMounted(async () => {
+  window.addEventListener("online", retrySession);
+  await verifySession({ quiet: true });
+  await Promise.all([
+    loadFilterOptions(),
+    view.value === "admin" && user.value?.role === "ADMIN" ? loadAdmin() : load(),
+  ]);
+  if (token.value && !user.value) await retrySession();
 });
 </script>
 <template>
@@ -637,20 +898,12 @@ onMounted(async () => {
             管理工作台
           </button>
         </nav>
-        <form
-          class="header-search"
-          @submit.prevent="
-            view = 'discover';
-            modal = '';
-            load();
-            feedScroll();
-          "
-        >
+        <form class="header-search" @submit.prevent="submitSearch(true)">
           <Search :size="18" /><input
-            v-model="q"
+            v-model="searchInput"
             aria-label="搜索片刻"
             placeholder="搜索片刻、作者或标签…"
-          /><button aria-label="提交搜索"><ArrowUpRight :size="17" /></button>
+          /><button aria-label="提交搜索" :disabled="invalidDateRange"><ArrowUpRight :size="17" /></button>
         </form>
         <div class="header-account" v-if="user">
           <button
@@ -682,6 +935,9 @@ onMounted(async () => {
             </button>
           </div>
         </div>
+        <button v-else-if="token" class="header-login" :disabled="!!sessionCheck" @click="retrySession">
+          <RefreshCw :size="18" />{{ sessionCheck ? "正在验证登录" : "重试验证登录" }}
+        </button>
         <button v-else class="header-login" @click="open('auth')">
           <UserRound :size="18" />登录 / 注册
         </button>
@@ -729,11 +985,12 @@ onMounted(async () => {
             <div class="feed-toolbar">
               <div class="feed-title">
                 <h2>{{ view === "mine" ? "我的回忆" : "片刻广场" }}</h2>
-                <span>{{ total }} 个片刻</span>
+                <span>{{ feedTotal }} 个片刻</span>
               </div>
               <div class="feed-actions">
                 <button
                   :class="{ selected: filters }"
+                  :aria-expanded="filters"
                   @click="filters = !filters"
                 >
                   <SlidersHorizontal :size="16" />筛选</button
@@ -750,78 +1007,71 @@ onMounted(async () => {
                 /></label>
               </div>
             </div>
-            <div class="category-tabs" aria-label="标签分类">
-              <button :class="{ active: !tag }" @click="chooseTag('')">
+            <p v-if="optionsError" role="alert">
+              标签和主题加载失败 <button class="subtle" @click="loadFilterOptions()">重新加载</button>
+            </p>
+            <div class="category-tabs" role="group" aria-label="标签筛选，可多选">
+              <button :class="{ active: !criteria.tags.length }" :aria-pressed="!criteria.tags.length" @click="chooseTag('')">
                 全部</button
               ><button
                 v-for="t in categoryTags"
                 :key="t"
-                :class="{ active: tag === t }"
+                :class="{ active: criteria.tags.includes(t) }"
+                :aria-pressed="criteria.tags.includes(t)"
                 @click="chooseTag(t)"
               >
                 {{ t }}
               </button>
             </div>
-            <form v-if="filters" class="filter-panel" @submit.prevent="load()">
+            <form v-if="filters" class="filter-panel" @submit.prevent="submitSearch()">
               <label
                 >关键词<input
-                  v-model="q"
+                  v-model="searchInput"
                   placeholder="标题、文字或作者" /></label
-              ><label>开始日期<input v-model="from" type="date" /></label
-              ><label>结束日期<input v-model="to" type="date" /></label
+              ><label>开始日期<input v-model="criteria.from" type="date" :aria-invalid="invalidDateRange" @change="load()" /></label
+              ><label>结束日期<input v-model="criteria.to" type="date" :aria-invalid="invalidDateRange" @change="load()" /></label
               ><label
-                >主题<select v-model="topic">
+                >主题<select v-model="criteria.topic" @change="load()">
                   <option value="">所有主题</option>
-                  <option v-for="t in topics" :key="t.id" :value="t.id">
+                  <option v-for="t in topics" :key="t.id" :value="String(t.id)">
                     {{ t.title }}
                   </option>
                 </select></label
-              ><button class="primary">应用筛选</button
-              ><button
-                class="subtle"
-                type="button"
-                @click="
-                  q = '';
-                  from = '';
-                  to = '';
-                  tag = '';
-                  topic = '';
-                  load();
-                "
-              >
-                重置
-              </button>
+              ><button class="primary" :disabled="invalidDateRange">应用筛选</button
+              ><button class="subtle" type="button" @click="resetFilters()">重置</button>
             </form>
-            <div v-if="topic || q" class="active-query">
-              <span v-if="q">搜索：{{ q }}</span
-              ><span v-if="topic"
-                >主题：{{
-                  topics.find((t) => String(t.id) === String(topic))?.title
-                }}</span
-              ><button
-                aria-label="清除搜索与主题"
-                @click="
-                  q = '';
-                  topic = '';
-                  load();
-                "
+            <div v-if="activeConditions.length" class="active-query" role="group" aria-label="当前筛选">
+              <button
+                v-for="condition in activeConditions"
+                :key="condition.field + ':' + (condition.value || '')"
+                :aria-label="'移除' + condition.label"
+                @click="removeCondition(condition)"
               >
-                <X :size="14" />
+                {{ condition.label }} <X :size="14" />
               </button>
+              <button class="clear-query" @click="resetFilters()">清空条件</button>
             </div>
-            <div class="state" v-if="loading">
+            <div class="state" v-if="invalidDateRange" role="alert">
+              <p class="error">开始日期不能晚于结束日期，请调整日期或重置筛选。</p>
+            </div>
+            <div class="state" v-else-if="feedLoading">
               <RefreshCw class="spin" :size="22" />
               <p>正在寻找那些值得记住的片刻…</p>
             </div>
-            <div class="state" v-else-if="error">
-              <p class="error">{{ error }}</p>
-              <button class="primary" @click="load()">重新加载</button>
+            <div class="state" v-else-if="feedError">
+              <p class="error">{{ feedError }}</p>
+              <button class="primary" @click="load(false)">重新加载</button>
             </div>
             <div class="state" v-else-if="!posts.length">
               <BookOpen :size="30" />
-              <h3>故事还没开始</h3>
-              <p>换个筛选试试，或留下属于你的第一个片刻。</p>
-              <button class="primary" @click="publish()">记录一个片刻</button>
+              <template v-if="activeConditions.length">
+                <h3>没有符合条件的片刻</h3>
+                <button class="primary" @click="resetFilters()">清空条件，查看全部</button>
+              </template>
+              <template v-else>
+                <h3>故事还没开始</h3>
+                <button class="primary" @click="publish()">记录一个片刻</button>
+              </template>
             </div>
             <div class="photo-grid" v-else>
               <article
@@ -833,6 +1083,7 @@ onMounted(async () => {
                 <button
                   class="photo-cover"
                   v-if="p.media.length"
+                  :disabled="p.status === 'HIDDEN'"
                   @click="detail(p)"
                   :aria-label="'查看：' + p.title"
                 >
@@ -868,7 +1119,7 @@ onMounted(async () => {
                     </div>
                   </div>
                 </button>
-                <button v-else class="words-cover" @click="detail(p)">
+                <button v-else class="words-cover" :disabled="p.status === 'HIDDEN'" @click="detail(p)">
                   <Quote :size="26" :stroke-width="1.4" />
                   <h3>{{ p.title }}</h3>
                   <p>{{ p.body }}</p>
@@ -882,6 +1133,7 @@ onMounted(async () => {
                   <span>{{ date(p.created_at) }}</span
                   ><button
                     @click="detail(p)"
+                    :disabled="p.status === 'HIDDEN'"
                     :aria-label="'查看 ' + p.commentCount + ' 条评论'"
                   >
                     <MessageCircle :size="14" />{{ p.commentCount }}
@@ -897,9 +1149,9 @@ onMounted(async () => {
                 </div>
               </article>
             </div>
-            <div class="pagination" v-if="total > 12">
+            <div class="pagination" v-if="!invalidDateRange && feedTotal > pageSize">
               <button
-                :disabled="page === 1"
+                :disabled="feedLoading || page === 1"
                 @click="
                   page--;
                   load(false);
@@ -907,9 +1159,9 @@ onMounted(async () => {
                 "
               >
                 <ChevronLeft :size="16" />上一页</button
-              ><span>{{ page }} / {{ Math.ceil(total / 12) }}</span
+              ><span>{{ page }} / {{ Math.ceil(feedTotal / pageSize) }}</span
               ><button
-                :disabled="page * 12 >= total"
+                :disabled="feedLoading || page * pageSize >= feedTotal"
                 @click="
                   page++;
                   load(false);
@@ -949,6 +1201,7 @@ onMounted(async () => {
                 <button
                   v-for="t in tags.slice(0, 10)"
                   :key="t.name"
+                  :aria-pressed="criteria.tags.includes(t.name)"
                   @click="chooseTag(t.name)"
                 >
                   # {{ t.name }}<small>{{ t.count }}</small>
@@ -992,7 +1245,7 @@ onMounted(async () => {
               <div
                 class="media-drop"
                 @dragover.prevent
-                @drop.prevent="dropFiles"
+                @drop.prevent="upload"
               >
                 <div class="upload-previews">
                   <div
@@ -1015,11 +1268,11 @@ onMounted(async () => {
                   <button
                     class="add-media"
                     type="button"
-                    :disabled="uploading || editor.media.length >= 9"
+                    :disabled="!!uploadRequest || editor.media.length >= 9"
                     @click="fileInput.click()"
                   >
                     <UploadCloud :size="28" /><span>{{
-                      uploading ? "正在上传…" : "添加照片 / 视频"
+                      uploadRequest ? "正在上传…" : "添加照片 / 视频"
                     }}</span
                     ><small>支持拖拽上传</small>
                   </button>
@@ -1083,7 +1336,7 @@ onMounted(async () => {
                     @click="saveDraft()"
                   >
                     <Save :size="16" />存为草稿</button
-                  ><button class="primary" :disabled="busy || uploading">
+                  ><button class="primary" :disabled="busy || !!uploadRequest">
                     <Send :size="17" />{{
                       busy ? "保存中…" : editor.id ? "保存修改" : "发布"
                     }}
@@ -1183,6 +1436,7 @@ onMounted(async () => {
                 <b>{{ selected.author }}</b
                 ><small>{{
                   new Date(selected.created_at).toLocaleString("zh-CN", {
+                    timeZone: "Asia/Shanghai",
                     year: "numeric",
                     month: "2-digit",
                     day: "2-digit",
@@ -1213,11 +1467,7 @@ onMounted(async () => {
               <button
                 v-for="t in selected.tags"
                 :key="t"
-                @click="
-                  modal = '';
-                  view = 'discover';
-                  chooseTag(t);
-                "
+                @click="discoverTag(t)"
               >
                 # {{ t }}
               </button>
@@ -1239,12 +1489,12 @@ onMounted(async () => {
                     @mouseenter="hoverScore = n"
                     @focus="hoverScore = n"
                     @blur="hoverScore = 0"
-                    @click="rate(n)"
+                    @click="chooseRating(n)"
                   >
                     <Star
                       :size="28"
                       :fill="
-                        n <= (hoverScore || score) ? 'currentColor' : 'none'
+                        n <= (pendingScore || hoverScore || (user && score)) ? 'currentColor' : 'none'
                       "
                     />
                   </button>
@@ -1252,6 +1502,7 @@ onMounted(async () => {
                 <small>{{
                   selected.user_id === user?.id
                     ? "自己的片刻不参与评分"
+                    : token && !user ? "登录状态待验证"
                     : score
                       ? "你的评分：" + score + " 分"
                       : "点击星星为这个片刻评分"
@@ -1281,17 +1532,22 @@ onMounted(async () => {
                   v-if="c.user_id === user?.id || user?.role === 'ADMIN'"
                   aria-label="删除评论"
                   class="danger"
+                  :disabled="busy"
                   @click="removeComment(c)"
                 >
                   <Trash2 :size="15" />
                 </button>
               </div>
-              <p v-if="!comments.length" class="no-comments">
+              <p v-if="!comments.length && !commentsError && !readingComments" class="no-comments">
                 还没有评论。留下第一句真诚的回应吧。
               </p>
-              <p v-if="selected.commentCount > 50" class="muted">
-                当前展示最近 50 条评论。
-              </p>
+              <p v-if="commentsError" class="error" role="alert">{{ commentsError }}</p>
+              <div v-if="readingComments || nextCommentsPage" class="comment-paging">
+                <button class="secondary" :disabled="readingComments || busy"
+                  @click="readComments(nextCommentsPage)">
+                  {{ readingComments ? "正在加载评论…" : commentsError ? "重试加载评论" : "加载更多评论" }}
+                </button>
+              </div>
             </div>
             <form
               v-if="user"
@@ -1306,8 +1562,8 @@ onMounted(async () => {
                 placeholder="写下你的评论…"
               /><button class="primary" :disabled="busy">发表评论</button>
             </form>
-            <button v-else class="primary" @click="open('auth')">
-              登录后发表评论
+            <button v-else class="primary" @click="needLogin()">
+              {{ token ? "验证登录后发表评论" : "登录后发表评论" }}
             </button>
           </section>
         </div>
@@ -1328,8 +1584,9 @@ onMounted(async () => {
         <div v-if="user?.role !== 'ADMIN'" class="state">
           <ShieldCheck />
           <h3>管理员工作空间</h3>
-          <p>请使用管理员账号登录。</p>
-          <button class="primary" @click="open('auth')">管理员登录</button>
+          <p>{{ token && !user ? "登录状态待验证。" : "请使用管理员账号登录。" }}</p>
+          <button v-if="token && !user" class="primary" :disabled="!!sessionCheck" @click="retrySession">验证登录</button>
+          <button v-else class="primary" @click="open('auth')">管理员登录</button>
         </div>
         <template v-else>
           <div class="chips admin-tabs">
@@ -1544,11 +1801,19 @@ onMounted(async () => {
           ? '登录片刻'
           : dialog === 'password'
             ? '账号与安全'
-            : '关于片刻'
+            : dialog === 'rating' ? '确认评分' : '关于片刻'
       "
       @keydown.tab="trapFocus"
     >
       <button class="close" aria-label="关闭" @click="dismissDialog"><X /></button>
+      <template v-if="dialog === 'rating'">
+        <h2>确认评分</h2>
+        <p>给这条片刻打 {{ pendingScore }} 星？</p>
+        <div class="rating-actions">
+          <button class="secondary rating-cancel" @click="dismissDialog">取消</button>
+          <button class="primary" :disabled="busy" @click="rate">提交评分</button>
+        </div>
+      </template>
       <template v-if="dialog === 'auth'"
         ><Aperture class="dialog-icon" :size="35" />
         <div class="eyebrow">WELCOME TO MOMENT</div>
@@ -1589,6 +1854,7 @@ onMounted(async () => {
           :disabled="Boolean(authRequest)"
           @click="
             register = !register;
+            authForm.password = '';
             error = '';
           "
         >

@@ -1,6 +1,54 @@
-<view class="page">
-  <view wx:if="{{!post && !error}}" class="notice">正在加载详情…</view>
-  <view wx:elif="{{error}}" class="error" bindtap="load">{{error}} · 点击重试</view><block wx:if="{{post}}"><view class="eyebrow">A MOMENT TO REMEMBER</view><view class="heading">{{post.title}}</view><view class="muted">{{post.author}} · {{post.date}}</view><view class="card"><view class="body">{{post.body}}</view></view><view wx:for="{{post.media}}" wx:key="id"><image wx:if="{{item.type==='image'}}" class="cover" src="{{item.url}}" mode="aspectFit"/><video wx:else class="cover" src="{{item.url}}" controls/></view><view class="tags"><text class="chip" wx:for="{{post.tags}}" wx:key="*this"># {{item}}</text></view><view class="card"><view class="section">给这个片刻打个分</view><view class="muted">{{post.average}} 分 · {{post.ratingCount}} 人评分</view><view class="row" wx:if="{{post.user_id!==userId}}"><button wx:for="{{[1,2,3,4,5]}}" wx:key="*this" bindtap="rate" data-n="{{item}}" disabled="{{busy}}">{{item}}★</button></view><view class="notice" wx:else>不能给自己的内容评分。</view></view><view class="section">片刻回应 · {{total}}</view>
-  <input value="{{body}}" bindinput="input" maxlength="-1" placeholder="留下 1–500 字的回应"/>
-  <button bindtap="send" loading="{{busy}}" disabled="{{busy}}">留下回应</button>
-<view class="comment" wx:for="{{comments}}" wx:key="id"><view>{{item.author}}</view><view class="body">{{item.body}}</view><button wx:if="{{item.user_id===userId||role==='ADMIN'}}" class="secondary" data-id="{{item.id}}" bindtap="remove">删除回应</button></view></block></view>
+<view class="page detail-page">
+  <view wx:if="{{unavailable}}" class="empty">
+    <view>{{error}}</view>
+    <button class="secondary" bindtap="goHome">返回片刻广场</button>
+  </view>
+  <view wx:elif="{{error}}" class="error" bindtap="load">{{error}} · 点击重试</view>
+  <view wx:elif="{{!post}}" class="notice">正在加载详情…</view>
+  <block wx:if="{{post}}">
+    <block wx:if="{{post.media.length}}">
+      <video wx:if="{{post.media[0].type==='video'}}" class="main-media" src="{{post.media[0].url}}" controls />
+      <image wx:elif="{{post.media.length===1}}" class="main-media" src="{{post.media[0].url}}" mode="aspectFit" bindtap="previewImage" data-url="{{post.media[0].url}}" aria-label="查看大图" />
+      <swiper wx:else class="main-media gallery" indicator-dots circular indicator-color="#aaa" indicator-active-color="#fff">
+        <swiper-item wx:for="{{post.media}}" wx:key="id">
+          <image class="gallery-image" src="{{item.url}}" mode="aspectFit" bindtap="previewImage" data-url="{{item.url}}" aria-label="查看第 {{index + 1}} 张大图" />
+        </swiper-item>
+      </swiper>
+    </block>
+    <view class="byline">
+      <text class="author">{{post.author}}</text>
+      <text class="small">{{post.publishedAt}}</text>
+    </view>
+    <view class="heading">{{post.title}}</view>
+    <view wx:if="{{post.body}}" class="body {{post.media.length ? '' : 'reading-note'}}">{{post.body}}</view>
+    <view wx:if="{{post.tags.length}}" class="tags">
+      <text class="chip" wx:for="{{post.tags}}" wx:key="*this"># {{item}}</text>
+    </view>
+
+    <view class="rating-panel">
+      <view class="rating-summary">
+        <text class="average">{{post.average}}</text><text> / 5</text>
+        <view class="small">共 {{post.ratingCount}} 人评分</view>
+      </view>
+      <view class="rating-action">
+        <view class="stars" wx:if="{{post.user_id!==userId}}">
+          <button wx:for="{{[1,2,3,4,5]}}" wx:key="*this" bindtap="rate" data-n="{{item}}" disabled="{{busy}}" aria-label="打 {{item}} 分">{{score >= item ? '★' : '☆'}}</button>
+        </view>
+        <view class="small">{{post.user_id===userId ? '自己的片刻不参与评分' : score ? '你的评分：' + score + ' 分' : '点击星星为这个片刻评分'}}</view>
+      </view>
+    </view>
+
+    <view class="section">评论 <text class="small">({{total}})</text></view>
+    <input value="{{body}}" bindinput="input" maxlength="-1" placeholder="写下你的评论…" aria-label="评论内容" />
+    <button class="send-comment" bindtap="send" loading="{{busy}}" disabled="{{busy}}">{{userId ? '发表评论' : '登录后发表评论'}}</button>
+    <view class="notice" wx:if="{{!comments.length && !error}}">还没有评论。留下第一句真诚的回应吧。</view>
+    <view class="comment" wx:for="{{comments}}" wx:key="id">
+      <view class="comment-head">
+        <text class="author">{{item.author}}</text>
+        <text wx:if="{{item.user_id===post.user_id}}" class="author-badge">作者</text>
+        <button wx:if="{{item.user_id===userId || role==='ADMIN'}}" size="mini" class="delete-comment" data-id="{{item.id}}" bindtap="remove">删除</button>
+      </view>
+      <view class="body">{{item.body}}</view>
+    </view>
+  </block>
+</view>

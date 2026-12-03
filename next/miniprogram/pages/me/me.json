@@ -1,3 +1,6 @@
 {
-  "navigationBarTitleText": "我的回忆"
+  "navigationBarTitleText": "我的回忆",
+  "navigationBarBackgroundColor": "#151c27",
+  "navigationBarTextStyle": "white",
+  "backgroundColor": "#0e1622"
 }

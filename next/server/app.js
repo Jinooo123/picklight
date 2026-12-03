@@ -242,9 +242,34 @@ export function createApp({
     };
     const sort = String(req.query.sort || "latest");
     if (!Object.hasOwn(orders, sort)) fail(400, "排序方式错误");
+    const withOrder = !mine && !isAdmin && req.query.includeOrder === "1";
+    let snapshotMaxId;
+    if (withOrder && sort === "latest" && req.query.snapshotMaxId !== undefined) {
+      const bound = req.query.snapshotMaxId;
+      snapshotMaxId = Number(bound);
+      if (typeof bound !== "string" || !/^\d+$/.test(bound) || !Number.isSafeInteger(snapshotMaxId))
+        fail(400, "分页快照上限无效");
+      where.push("p.id <= ?");
+      params.push(snapshotMaxId);
+    }
     const base =
       " FROM posts p JOIN users u ON u.id=p.user_id" +
       (where.length ? " WHERE " + where.join(" AND ") : "");
+    if (withOrder) {
+      // 用同一次读取的排序生成当前页和版本。翻页时只需传递摘要。
+      return transaction("BEGIN", () => {
+        const ids = all("SELECT p.id" + base + " ORDER BY " + orders[sort], ...params).map(row => row.id);
+        const pageIds = ids.slice((p - 1) * s, p * s);
+        const rows = all(
+          "SELECT p.* FROM json_each(?) positions JOIN posts p ON p.id=positions.value ORDER BY positions.key",
+          JSON.stringify(pageIds),
+        );
+        const result = { items: rows.map(row => mapped(row, req.user?.id)), page: p, pageSize: s,
+          total: ids.length, orderVersion: digest(ids.join(",")) };
+        if (sort === "latest") result.snapshotMaxId = snapshotMaxId ?? ids.reduce((max, id) => Math.max(max, id), 0);
+        return result;
+      });
+    }
     return {
       items: all(
         "SELECT p.*" + base + " ORDER BY " + orders[sort] + " LIMIT ? OFFSET ?",
@@ -484,13 +509,12 @@ export function createApp({
     run("UPDATE posts SET status='DELETED' WHERE id=?", p.id);
     ok(res, null);
   });
-  // 序号或重试标识与对应的业务记录一起提交。
-  function interactionTransaction(write) {
-    db.exec("BEGIN IMMEDIATE");
+  function transaction(begin, operation) {
+    db.exec(begin);
     try {
-      const changed = write();
+      const result = operation();
       db.exec("COMMIT");
-      return changed;
+      return result;
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
@@ -505,7 +529,7 @@ export function createApp({
     const { sequence } = req.body;
     if (sequence !== undefined && (!Number.isSafeInteger(sequence) || sequence < 1))
       fail(400, "评分序号必须为正整数");
-    const changed = interactionTransaction(() => {
+    const changed = transaction("BEGIN IMMEDIATE", () => {
       if (sequence !== undefined) {
         const token = req.headers.authorization.replace(/^Bearer /, "");
         const result = run(
@@ -526,22 +550,24 @@ export function createApp({
     ok(res, mapped(p, req.user.id));
   });
   app.get("/api/posts/:id/comments", (req, res) => {
-    visible(req.params.id);
-    const [p, s] = page(req);
-    ok(res, {
-      items: all(
+    const [requestedPage, pageSize] = page(req);
+    const result = transaction("BEGIN", () => {
+      visible(req.params.id);
+      const { total, newest } = one(
+        "SELECT count(*) total, coalesce(max(id),0) newest FROM comments WHERE post_id=? AND status='ACTIVE'",
+        req.params.id,
+      );
+      // 新评论的 ID 递增，已有评论只能逻辑删除。同一最大有效 ID 下，删除会改变总数。
+      const orderVersion = newest + ":" + total;
+      const reset = req.query.orderVersion !== undefined && req.query.orderVersion !== orderVersion;
+      const actualPage = reset ? 1 : requestedPage;
+      const items = all(
         "SELECT c.id,c.body,c.user_id,u.nickname author,c.created_at FROM comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? AND c.status='ACTIVE' ORDER BY c.id DESC LIMIT ? OFFSET ?",
-        req.params.id,
-        s,
-        (p - 1) * s,
-      ),
-      total: one(
-        "SELECT count(*) n FROM comments WHERE post_id=? AND status='ACTIVE'",
-        req.params.id,
-      ).n,
-      page: p,
-      pageSize: s,
+        req.params.id, pageSize, (actualPage - 1) * pageSize,
+      );
+      return { items, page: actualPage, pageSize, total, orderVersion };
     });
+    ok(res, result);
   });
   app.post("/api/posts/:id/comments", auth, (req, res) => {
     const p = visible(req.params.id);
@@ -550,7 +576,7 @@ export function createApp({
     if (requestId !== undefined &&
         (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(requestId)))
       fail(400, "评论请求标识无效");
-    const created = interactionTransaction(() => {
+    const created = transaction("BEGIN IMMEDIATE", () => {
       if (requestId !== undefined) {
         const existing = one(
           `SELECT c.body FROM comment_requests r JOIN comments c ON c.id=r.comment_id

@@ -1,4 +1,32 @@
 const app = () => getApp();
+let openingLogin = false;
+
+function openLogin() {
+  if (openingLogin || getCurrentPages().slice(-1)[0]?.route === "pages/auth/auth") return;
+  openingLogin = true;
+  wx.navigateTo({ url: "/pages/auth/auth", complete: () => { openingLogin = false; } });
+}
+
+function clearSession(token) {
+  if (!token || token !== wx.getStorageSync("moment-token")) return false;
+  wx.removeStorageSync("moment-token");
+  wx.removeStorageSync("moment-user");
+  app().globalData.user = null;
+  app().globalData.edit = null;
+  return true;
+}
+
+function responseError(url, statusCode, message, token) {
+  const error = Object.assign(new Error(statusCode >= 500 ? "服务暂不可用，请稍后重试" : message || "请求失败"), { statusCode });
+  if (statusCode === 401 && !url.startsWith("/auth/") && clearSession(token)) openLogin();
+  return error;
+}
+
+function networkError(cause) {
+  const timeout = /timeout/i.test(cause?.errMsg || "");
+  return Object.assign(new Error(timeout ? "请求超时，请重试" : "连接失败，请检查服务地址与网络"), { transportFailure: true });
+}
+
 function request(url, method = "GET", data) {
   return new Promise((resolve, reject) => {
     const token = wx.getStorageSync("moment-token") || "";
@@ -6,27 +34,15 @@ function request(url, method = "GET", data) {
       url: app().globalData.api + "/api" + url,
       method,
       data,
+      timeout: 15000,
       header: {
         Authorization: "Bearer " + token,
       },
       success: (r) => {
         if (r.statusCode >= 200 && r.statusCode < 300) resolve(r.data.data);
-        else {
-          // 凭据错误与会话过期独立；旧请求只能清掉自己携带的会话。
-          if (
-            r.statusCode === 401 && token && token === wx.getStorageSync("moment-token") &&
-            url !== "/auth/login" && url !== "/auth/register"
-          ) {
-            wx.removeStorageSync("moment-token");
-            wx.removeStorageSync("moment-user");
-            app().globalData.user = null;
-          }
-          const error = new Error(r.data?.message || "请求失败");
-          error.statusCode = r.statusCode;
-          reject(error);
-        }
+        else reject(responseError(url, r.statusCode, r.data?.message, token));
       },
-      fail: () => reject(Object.assign(Error("连接失败，请检查服务地址与网络"), { transportFailure: true })),
+      fail: cause => reject(networkError(cause)),
     });
   });
 }
@@ -39,46 +55,45 @@ function report(e) {
 }
 function login() {
   if (wx.getStorageSync("moment-token")) return true;
-  wx.navigateTo({ url: "/pages/auth/auth" });
+  openLogin();
   return false;
 }
 function media(m) {
-  return {
-    ...m,
-    url:
-      app().globalData.api +
-      m.url +
-      (m.url.startsWith("/uploads/")
-        ? "?token=" + wx.getStorageSync("moment-token")
-        : ""),
-  };
+  const base = app().globalData.api;
+  // 草稿里的预览地址可能已经带有同一账号上一次登录的凭据。
+  let path = m.url.startsWith(base + "/") ? m.url.slice(base.length) : m.url;
+  if (path.startsWith("/uploads/")) {
+    path = path.split("?")[0] + "?token=" + encodeURIComponent(wx.getStorageSync("moment-token") || "");
+  }
+  return { ...m, url: base + path };
 }
 function post(p) {
   // 与 /posts 的日期筛选一致，使用北京时间自然日。
-  const beijingTime = Date.parse(p.created_at) + 8 * 60 * 60 * 1000;
+  const beijingTime = new Date(Date.parse(p.created_at) + 8 * 60 * 60 * 1000).toISOString();
   return {
     ...p,
-    date: new Date(beijingTime).toISOString().slice(0, 10),
+    date: beijingTime.slice(0, 10),
+    publishedAt: beijingTime.slice(0, 16).replace("T", " "),
     media: p.media.map(media),
   };
 }
-function upload(file) {
+function upload(file, token = wx.getStorageSync("moment-token") || "") {
   return new Promise((resolve, reject) =>
     wx.uploadFile({
       url: app().globalData.api + "/api/media",
       filePath: file,
       name: "file",
-      header: { Authorization: "Bearer " + wx.getStorageSync("moment-token") },
+      header: { Authorization: "Bearer " + token },
       success: (r) => {
         try {
-          const b = JSON.parse(r.data);
-          r.statusCode === 200 ? resolve(b.data) : reject(Error(b.message));
+          const b = r.data ? JSON.parse(r.data) : {};
+          r.statusCode === 200 ? resolve(b.data) : reject(responseError("/media", r.statusCode, b.message, token));
         } catch {
-          reject(Error("上传响应异常"));
+          reject(responseError("/media", r.statusCode, "上传响应异常", token));
         }
       },
-      fail: () => reject(Error("上传失败，请重试")),
+      fail: cause => reject(networkError(cause)),
     }),
   );
 }
-module.exports = { request, report, login, post, media, upload };
+module.exports = { request, report, login, post, media, upload, clearSession };
