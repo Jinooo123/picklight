@@ -6,6 +6,23 @@ function nextRatingSequence() {
   wx.setStorageSync("moment-rating-sequence", sequence);
   return sequence;
 }
+
+async function saveRating(id, rating, token) {
+  const write = () => a.request("/posts/" + id + "/rating", "PUT", rating);
+  try {
+    return await write();
+  } catch (error) {
+    if (!error.transportFailure || wx.getStorageSync("moment-token") !== token) throw error;
+  }
+  // 没收到 HTTP 响应，首笔仍可能入库。只在原会话按原序号重试一次。
+  try {
+    return await write();
+  } catch (error) {
+    error.ratingUnconfirmed = true;
+    throw error;
+  }
+}
+
 Page({
   data: {
     post: null,
@@ -28,20 +45,22 @@ Page({
     // 返回首页会重新读取当前卡片，离开前发出的读取结果已经过期。
     this.readVersion = (this.readVersion || 0) + 1;
   },
+  onHide() {
+    this.refreshOnShow = true;
+    this.readVersion = (this.readVersion || 0) + 1;
+  },
   onShow() {
     const u = wx.getStorageSync("moment-user");
     this.setData({ userId: u ? u.id : null, role: u ? u.role : "" });
-    if (this.refreshAfterLogin) {
-      this.refreshAfterLogin = false;
+    if (this.refreshOnShow) {
+      this.refreshOnShow = false;
       this.hasMoreComments = false;
       this.setData({ post: null, score: 0, comments: [], total: 0, page: 1 });
       return this.load();
     }
   },
   canInteract() {
-    if (a.login()) return !this.data.busy;
-    this.refreshAfterLogin = true;
-    return false;
+    return a.login() && !this.data.busy;
   },
   notifyHome(name, details) {
     this.getOpenerEventChannel?.()?.emit?.(name, details);
@@ -131,18 +150,44 @@ Page({
       if (!answer.confirm || this.unloaded || wx.getStorageSync("moment-token") !== token) return;
       sequence = nextRatingSequence();
       pendingRatings.set(key, sequence);
-      const { average, ratingCount, myScore } = await a.request("/posts/" + this.id + "/rating", "PUT", { score: n, sequence });
-      if (pendingRatings.get(key) !== sequence || !this.data.post) return;
+      const readVersion = this.readVersion;
+      const { average, ratingCount, myScore } = await saveRating(this.id, { score: n, sequence }, token);
+      if (wx.getStorageSync("moment-token") !== token) return;
+      const update = { id: Number(this.id), average };
+      if (this.unloaded || pendingRatings.get(key) !== sequence) {
+        // 较晚的评分也可能没有成功，已确认的旧写入仍需让首页重读。
+        this.notifyHome("engagementChanged", update);
+        return;
+      }
+      if (!this.data.post && !this.readingComments) return;
+      if (this.refreshOnShow) return;
+      wx.showToast({ title: "评分已保存" });
+      if (this.readVersion !== readVersion) {
+        // 提交期间详情发生过刷新，两份快照的到达顺序不能代表数据库写入顺序。
+        await this.load();
+        return;
+      }
       this.savedRating = { average, ratingCount, myScore };
-      this.setData({ post: { ...this.data.post, ...this.savedRating }, score: myScore });
-      this.notifyHome("engagementChanged", { id: this.data.post.id, average });
-      if (!this.unloaded) wx.showToast({ title: "评分已保存" });
+      if (this.data.post)
+        this.setData({ post: { ...this.data.post, ...this.savedRating }, score: myScore });
+      this.notifyHome("engagementChanged", update);
     } catch (e) {
+      const session = wx.getStorageSync("moment-token");
+      if (session !== token) {
+        if (!session && e.statusCode === 401 && !this.unloaded) a.report(e);
+        return;
+      }
+      if (e.ratingUnconfirmed && e.statusCode !== 404) {
+        a.report(new Error("评分未确认，请刷新查看或重新评分"));
+        if (this.unloaded) this.notifyHome("ratingUnconfirmed", { id: Number(this.id) });
+        else if (!this.refreshOnShow) await this.load();
+        return;
+      }
       if (sequence !== undefined && pendingRatings.get(key) !== sequence) return;
       if (!this.handleUnavailable(e) && !this.unloaded) a.report(e);
     } finally {
       if (pendingRatings.get(key) === sequence) pendingRatings.delete(key);
-      this.setData({ busy: false });
+      if (!this.unloaded) this.setData({ busy: false });
     }
   },
   async send() {

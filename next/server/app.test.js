@@ -503,6 +503,30 @@ test("从第二页进入详情并评论，返回时保留原结果，手动刷�
   assert.equal(home.data.items.length, 10);
 });
 
+test("详情切回前台显示作者的新内容，作者删除后收起正文和互动入口", async (t) => {
+  const { base, signup, req } = await fixture(t);
+  const author = await signup("author");
+  const { data: item } = await req("/posts", "POST", post, author.token);
+  const { api, wx, app } = nativeHome(base, {});
+  const detail = nativePage("detail", api, wx, app);
+  await detail.onLoad({ id: String(item.id) });
+  await detail.onShow();
+  assert.equal(detail.data.post.title, post.title);
+  detail.input({ detail: { value: "未提交的回应" } });
+
+  const path = "/posts/" + item.id;
+  detail.onHide();
+  assert.equal((await req(path, "PUT", { ...post, title: "作者的新标题" }, author.token)).status, 200);
+  await detail.onShow();
+  assert.equal(detail.data.post.title, "作者的新标题");
+  detail.onHide();
+  assert.equal((await req(path, "DELETE", null, author.token)).status, 200);
+  await detail.onShow();
+  assert.equal(detail.data.post, null);
+  assert.match(detail.data.error, /不存在|下架/);
+  assert.equal(detail.data.body, "未提交的回应");
+});
+
 test("游客登录回到第二页的详情，评分取消零写入，非法评论在发送前拦截", async (t) => {
   const { base, signup, req } = await fixture(t);
   const author = await signup("author");
@@ -517,6 +541,7 @@ test("游客登录回到第二页的详情，评分取消零写入，非法评�
   let detailEvents;
   wx.navigateTo = ({ url, events }) => {
     routes.push(url);
+    if (url === "/pages/auth/auth") detail.onHide();
     if (events) detailEvents = events;
   };
   wx.navigateBack = () => { routes.pop(); };
@@ -824,6 +849,34 @@ test("跨详情重新评分，先确认的请求晚到时保留最新分数", as
   assert.equal(legacy.data.myScore, 3);
   const repeated = await req(path + "/rating", "PUT", { score: 5, sequence: sequences[1] }, reader.token);
   assert.equal(repeated.data.myScore, 3);
+});
+
+test("评分已入库而响应丢失时，自动重试保留另一读者的均分且只记一次写入", async t => {
+  const { base, signup, req, db } = await fixture(t);
+  const author = await signup("author"), reader = await signup("reader"), other = await signup("other");
+  const { data: item } = await req("/posts", "POST", post, author.token);
+  const { api, wx } = nativeHome(base, reader);
+  const detail = nativePage("detail", api, wx);
+  wx.showModal = async () => ({ confirm: true });
+  wx.showToast = () => {};
+  await detail.onLoad({ id: item.id });
+
+  const request = wx.request;
+  const sent = [];
+  wx.request = options => {
+    if (options.method !== "PUT") return request(options);
+    sent.push(options.data.sequence);
+    if (sent.length > 1) return request(options);
+    request({ ...options, success: async () => {
+      await req("/posts/" + item.id + "/rating", "PUT", { score: 1 }, other.token);
+      options.fail();
+    } });
+  };
+  await detail.rate({ currentTarget: { dataset: { n: 5 } } });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
+  assert.deepEqual([detail.data.score, detail.data.post.average, detail.data.post.ratingCount], [5, 3, 2]);
+  assert.equal(db.prepare("SELECT count(*) n FROM events WHERE action='RATING_UPSERT'").get().n, 2);
 });
 
 test("评论回包丢失后重试只发布一次，主动新写同文仍可发布", async t => {

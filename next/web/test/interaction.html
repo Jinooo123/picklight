@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>桌面登录与评分回归</title>
+<script type="module">
+const password = "LocalFixture123!";
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(predicate, description) {
+  for (let attempt = 0; attempt < 250; attempt++) {
+    const value = predicate();
+    if (value) return value;
+    await pause(20);
+  }
+  throw new Error("未能观察到" + description);
+}
+async function api(path, method = "GET", body, token) {
+  const response = await fetch("/api" + path, {
+    method, headers: { "Content-Type": "application/json", ...(token && { Authorization: "Bearer " + token }) },
+    body: body && JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error("接口失败 " + path + " " + response.status);
+  return (await response.json()).data;
+}
+async function detailTab() {
+  const tab = window.open("/", "_blank");
+  const card = await until(() => tab.document.querySelector(".moment-card button"), "片刻卡片");
+  card.click();
+  await until(() => tab.document.querySelector(".detail-page"), "详情页");
+  return tab;
+}
+async function signIn(tab) {
+  const page = tab.document;
+  page.querySelector(".detail-page button.primary").click();
+  const form = await until(() => page.querySelector(".dialog form"), "登录表单");
+  for (const [selector, value] of [['[autocomplete="username"]', "reader"], ['[type="password"]', password]]) {
+    const input = form.querySelector(selector);
+    input.value = value;
+    input.dispatchEvent(new tab.Event("input", { bubbles: true }));
+  }
+  form.requestSubmit();
+}
+async function checkInteractions() {
+  const register = username => api("/auth/register", "POST", { username, nickname: username, password });
+  const author = await register("author");
+  await register("reader");
+  const post = await api("/posts", "POST", { title: "桌面验收", body: "校园随记", tags: [], mediaIds: [] }, author.token);
+  const postPath = "/posts/" + post.id;
+  const first = await detailTab();
+  const page = first.document;
+  const network = first.fetch.bind(first);
+  const received = Promise.withResolvers(), release = Promise.withResolvers();
+  const delivered = Promise.withResolvers();
+  first.fetch = async (...args) => {
+    const response = await network(...args);
+    if (args[0] === "/api/auth/login") {
+      const data = await response.text();
+      received.resolve();
+      await release.promise;
+      // 向页面交付已接收的响应，即使用户已经关闭登录框。
+      setTimeout(() => delivered.resolve(), 0);
+      return new Response(data, { status: response.status });
+    }
+    return response;
+  };
+  await signIn(first);
+  await received.promise;
+  page.querySelector(".dialog .close").click();
+  release.resolve();
+  await delivered.promise;
+  await until(() => !page.querySelector(".dialog"), "登录框关闭");
+  if (localStorage.getItem("moment-token") || !page.querySelector(".detail-page .comments-heading")) {
+    throw new Error("关闭登录后应留在原详情并保持游客身份");
+  }
+  first.fetch = network;
+  await signIn(first);
+  await until(() => page.querySelector(".detail-page .comment-compose"), "登录成功后恢复评论入口");
+
+  const second = await detailTab();
+  const heldRating = Promise.withResolvers(), releaseRating = Promise.withResolvers();
+  first.fetch = async (...args) => {
+    if (args[0] === "/api" + postPath + "/rating") { heldRating.resolve(); await releaseRating.promise; }
+    return network(...args);
+  };
+  const scoredFive = tab => tab.document.querySelector(".rating-panel")?.textContent.includes("你的评分：5 分");
+  page.querySelector('[aria-label="1 分"]').click();
+  await heldRating.promise;
+  second.document.querySelector('[aria-label="5 分"]').click();
+  await until(() => scoredFive(second), "后评分的标签页显示 5 分");
+  releaseRating.resolve();
+  await until(() => scoredFive(first), "先评分的标签页显示最终 5 分");
+  const saved = await api(postPath);
+  if (saved.average !== 5 || saved.ratingCount !== 1) throw new Error("最后一次评分未被正确保存");
+
+  localStorage.removeItem("moment-token");
+  const guest = await detailTab();
+  guest.document.querySelector(".header-login").click();
+  await until(() => guest.document.querySelector(".dialog"), "新游客打开登录框");
+  await api(postPath, "DELETE", undefined, author.token);
+  guest.document.querySelector(".dialog .close").click();
+  await until(() => !guest.document.querySelector(".detail-page") &&
+    guest.document.querySelector(".toast")?.textContent.includes("下架"), "取消登录后移除已下架详情");
+}
+
+const report = await checkInteractions().then(() => ({ passed: true }), error => ({ error: error.stack }));
+await fetch("/__result", {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(report),
+});
+</script>

@@ -1,12 +1,14 @@
 <script setup>
 import {
   ref,
+  shallowRef,
   computed,
   onMounted,
   onBeforeUnmount,
   watch,
   nextTick,
 } from "vue";
+import { nextRatingSequence } from "./rating-sequence.js";
 import {
   Aperture,
   Compass,
@@ -52,6 +54,8 @@ const user = ref(null),
   view = ref(location.hash.startsWith("#admin") ? "admin" : "discover"),
   adminTab = ref("overview"),
   modal = ref(""),
+  dialog = ref(""),
+  authRequest = shallowRef(null),
   busy = ref(false),
   loading = ref(false),
   error = ref(""),
@@ -95,6 +99,7 @@ const mediaIndex = ref(0),
   fileInput = ref(null),
   sort = ref("latest");
 let commentAttempt;
+let detailRevision = 0;
 const categoryTags = computed(() =>
   [
     ...new Set([
@@ -175,17 +180,15 @@ function trapFocus(e) {
 }
 function escapeKey(e) {
   if (e.key === "Escape") {
-    if (["auth", "password", "about"].includes(modal.value)) modal.value = "";
+    if (dialog.value) dismissDialog();
     accountMenu.value = false;
     ownerMenu.value = false;
   }
 }
 watch(
-  () => modal.value,
+  dialog,
   async (value) => {
-    document.body.style.overflow = ["auth", "password", "about"].includes(value)
-      ? "hidden"
-      : "";
+    document.body.style.overflow = value ? "hidden" : "";
     if (value) {
       await nextTick();
       document.querySelector(".dialog input")?.focus();
@@ -194,6 +197,7 @@ watch(
 );
 onMounted(() => window.addEventListener("keydown", escapeKey));
 onBeforeUnmount(() => {
+  authRequest.value?.abort();
   window.removeEventListener("keydown", escapeKey);
   document.body.style.overflow = "";
 });
@@ -210,12 +214,13 @@ const chartMax = computed(() =>
   ),
 );
 async function api(url, options = {}) {
+  const requestToken = token.value;
   const form = options.body instanceof FormData;
   const r = await fetch("/api" + url, {
     ...options,
     headers: {
       ...(form ? {} : { "Content-Type": "application/json" }),
-      ...(token.value ? { Authorization: "Bearer " + token.value } : {}),
+      ...(requestToken ? { Authorization: "Bearer " + requestToken } : {}),
       ...options.headers,
     },
     body: options.body
@@ -226,12 +231,12 @@ async function api(url, options = {}) {
   });
   const b = await r.json();
   if (!r.ok) {
-    if (r.status === 401 && user.value) {
+    if (r.status === 401 && requestToken && token.value === requestToken && !options.signal?.aborted) {
       user.value = null;
       token.value = "";
-      localStorage.removeItem("moment-token");
+      if (localStorage.getItem("moment-token") === requestToken) localStorage.removeItem("moment-token");
     }
-    throw Error(b.message || "请求失败");
+    throw Object.assign(new Error(b.message || "请求失败"), { status: r.status });
   }
   return b.data;
 }
@@ -254,7 +259,19 @@ async function action(fn) {
 }
 function open(name) {
   error.value = "";
-  modal.value = name;
+  if (["auth", "password", "about"].includes(name)) dialog.value = name;
+  else modal.value = name;
+}
+function closeDialog() {
+  authRequest.value?.abort();
+  authRequest.value = null;
+  dialog.value = "";
+  error.value = "";
+}
+async function dismissDialog() {
+  const id = dialog.value === "auth" && modal.value === "detail" && selected.value?.id;
+  closeDialog();
+  if (id) await refreshDetail(id, true);
 }
 function needLogin() {
   if (user.value) return true;
@@ -303,19 +320,35 @@ async function navigate(v) {
   } else await load();
 }
 async function login() {
-  await action(async () => {
-    const b = await api("/auth/" + (register.value ? "register" : "login"), {
+  if (dialog.value !== "auth" || authRequest.value) return;
+  const request = new AbortController();
+  authRequest.value = request;
+  error.value = "";
+  let session;
+  try {
+    session = await api("/auth/" + (register.value ? "register" : "login"), {
       method: "POST",
       body: authForm.value,
+      signal: request.signal,
     });
-    token.value = b.token;
-    user.value = b.user;
-    localStorage.setItem("moment-token", b.token);
-    modal.value = "";
-    notice("欢迎来到片刻");
-    if (view.value === "admin" && b.user.role === "ADMIN") await loadAdmin();
-    else if (view.value === "admin") await navigate("discover");
-  });
+  } catch (e) {
+    if (!request.signal.aborted) error.value = e.message;
+    return;
+  } finally {
+    if (authRequest.value === request) authRequest.value = null;
+  }
+  if (request.signal.aborted) return;
+  token.value = session.token;
+  user.value = session.user;
+  localStorage.setItem("moment-token", session.token);
+  closeDialog();
+  notice("欢迎来到片刻");
+  if (modal.value === "detail") {
+    await refreshDetail(selected.value.id, true);
+  } else if (view.value === "admin") {
+    if (session.user.role === "ADMIN") await loadAdmin();
+    else await navigate("discover");
+  }
 }
 async function logout() {
   await action(async () => {
@@ -390,6 +423,7 @@ async function save() {
 }
 async function detail(p) {
   await action(async () => {
+    detailRevision++;
     selected.value = await api("/posts/" + p.id);
     comments.value = (
       await api("/posts/" + p.id + "/comments?pageSize=50")
@@ -403,16 +437,45 @@ async function detail(p) {
     window.scrollTo({ top: 0, behavior: "instant" });
   });
 }
+async function refreshDetail(id, reloadComments = false) {
+  const revision = ++detailRevision;
+  const session = token.value;
+  const isCurrent = () => revision === detailRevision && session === token.value &&
+    modal.value === "detail" && selected.value?.id === id;
+  try {
+    const post = await api("/posts/" + id);
+    const responses = reloadComments ? await api("/posts/" + id + "/comments?pageSize=50") : null;
+    if (isCurrent()) {
+      selected.value = post;
+      if (responses) comments.value = responses.items;
+      score.value = post.myScore || 0;
+    }
+  } catch (e) {
+    if (!isCurrent()) return;
+    if (e.status === 404) {
+      closePage();
+      await load(false);
+    }
+    notice(e.message);
+  }
+}
 async function rate(n) {
   if (!needLogin()) return;
   await action(async () => {
-    selected.value = await api("/posts/" + selected.value.id + "/rating", {
+    detailRevision++;
+    const id = selected.value.id;
+    const sequence = await nextRatingSequence();
+    const saved = await api("/posts/" + id + "/rating", {
       method: "PUT",
-      body: { score: n },
+      body: { score: n, sequence },
     });
-    score.value = n;
+    if (modal.value === "detail" && selected.value?.id === id) {
+      selected.value = saved;
+      score.value = saved.myScore || 0;
+    }
     notice("评分已保存");
     await load(false);
+    if (modal.value === "detail" && selected.value?.id === id) await refreshDetail(id);
   });
 }
 async function sendComment() {
@@ -459,7 +522,7 @@ async function changePassword() {
     token.value = "";
     user.value = null;
     localStorage.removeItem("moment-token");
-    modal.value = "auth";
+    open("auth");
     notice("密码已修改，请重新登录");
   });
 }
@@ -536,6 +599,7 @@ onMounted(async () => {
 <template>
   <div
     class="moment-app"
+    :inert="Boolean(dialog)"
     :class="{
       workspace: isWorkspace,
       reading: modal === 'detail',
@@ -1468,24 +1532,24 @@ onMounted(async () => {
   <div class="toast" role="status" v-if="toast">{{ toast }}</div>
   <div
     class="overlay"
-    v-if="['auth', 'password', 'about'].includes(modal)"
-    @click.self="modal = ''"
+    v-if="dialog"
+    @click.self="dismissDialog"
   >
     <section
       class="dialog"
       role="dialog"
       aria-modal="true"
       :aria-label="
-        modal === 'auth'
+        dialog === 'auth'
           ? '登录片刻'
-          : modal === 'password'
+          : dialog === 'password'
             ? '账号与安全'
             : '关于片刻'
       "
       @keydown.tab="trapFocus"
     >
-      <button class="close" aria-label="关闭" @click="modal = ''"><X /></button>
-      <template v-if="modal === 'auth'"
+      <button class="close" aria-label="关闭" @click="dismissDialog"><X /></button>
+      <template v-if="dialog === 'auth'"
         ><Aperture class="dialog-icon" :size="35" />
         <div class="eyebrow">WELCOME TO MOMENT</div>
         <h2>{{ register ? "让故事从这里开始" : "欢迎回到，片刻。" }}</h2>
@@ -1516,12 +1580,13 @@ onMounted(async () => {
               placeholder="至少 8 位"
           /></label>
           <p class="error" v-if="error">{{ error }}</p>
-          <button class="primary full" :disabled="busy">
-            {{ busy ? "请稍候…" : register ? "创建账号" : "登录片刻" }}
+          <button class="primary full" :disabled="Boolean(authRequest)">
+            {{ authRequest ? "请稍候…" : register ? "创建账号" : "登录片刻" }}
           </button>
         </form>
         <button
           class="switch-auth"
+          :disabled="Boolean(authRequest)"
           @click="
             register = !register;
             error = '';
@@ -1530,7 +1595,7 @@ onMounted(async () => {
           {{ register ? "已有账号？去登录" : "第一次来？创建账号" }}
         </button></template
       >
-      <template v-if="modal === 'password'"
+      <template v-if="dialog === 'password'"
         ><h2>账号与安全</h2>
         <p>修改密码后，所有设备需要重新登录。</p>
         <form @submit.prevent="changePassword">
@@ -1553,7 +1618,7 @@ onMounted(async () => {
           <button class="primary full" :disabled="busy">保存新密码</button>
         </form></template
       >
-      <template v-if="modal === 'about'"
+      <template v-if="dialog === 'about'"
         ><Camera class="dialog-icon" :size="32" /><span class="eyebrow"
           >LIFE, THROUGH YOUR LENS</span
         >
@@ -1564,7 +1629,7 @@ onMounted(async () => {
         <button
           class="primary full"
           @click="
-            modal = '';
+            closeDialog();
             publish();
           "
         >

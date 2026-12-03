@@ -7,7 +7,7 @@ const homeSource = readFileSync(new URL("../miniprogram/pages/home/home.js", imp
 const homeMarkup = readFileSync(new URL("../miniprogram/pages/home/home.wxml", import.meta.url), "utf8");
 const tapCard = id => ({ currentTarget: { dataset: { id } } });
 
-function homeFixture() {
+function homeFixture(now = Date.now) {
   const rows = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, tags: ["校园"], average: 0, commentCount: 0 }));
   const requests = [];
   const detailRequests = [];
@@ -43,7 +43,7 @@ function homeFixture() {
     report: error => errors.push(error),
   };
   let home;
-  vm.runInNewContext(homeSource, { require: () => api, Page: page => { home = page; }, wx });
+  vm.runInNewContext(homeSource, { require: () => api, Page: page => { home = page; }, wx, Date: { now } });
   home.setData = patch => {
     for (const [key, value] of Object.entries(patch)) {
       const card = /^items\[(\d+)\]\.(\w+)$/.exec(key);
@@ -170,6 +170,36 @@ test("详情连点只发起一次导航，导航失败后允许再点，返回�
   assert.equal(navigations.length, 3);
 });
 
+test("导航未离开首页时可再次打开，真正离开后屏蔽连点直到返回", async () => {
+  let time = 10_000;
+  const { home, navigations, requests, detailRequests } = homeFixture(() => time);
+  await home.onShow();
+  await home.onReachBottom();
+
+  home.detail(tapCard(14));
+  navigations[0].complete(); // 系统结束 navigateTo，但首页没有隐藏。
+  home.detail(tapCard(14));
+  assert.equal(navigations.length, 2);
+  navigations[0].complete(); // 前一次的迟到回调不得解除本次防连点。
+  home.detail(tapCard(15));
+  assert.equal(navigations.length, 2);
+
+  time += 2000; // 第二次导航连 complete 都没收到，仍允许用户重试。
+  home.detail(tapCard(14));
+  assert.equal(navigations.length, 3);
+  home.onHide();
+  navigations[2].complete();
+  time += 2000;
+  home.detail(tapCard(15));
+  assert.equal(navigations.length, 3);
+  await home.onShow();
+  assert.deepEqual(detailRequests, [14]);
+  assert.deepEqual(requests, [1, 2]);
+  assert.equal(home.data.page, 2);
+  home.detail(tapCard(14));
+  assert.equal(navigations.length, 4);
+});
+
 test("详情停留期间下架，返回时只核对打开的动态并补满第二页", async () => {
   const { home, rows, requests, detailRequests } = homeFixture();
   await home.tag({ currentTarget: { dataset: { tag: "校园" } } });
@@ -242,35 +272,39 @@ test("重复进入同一动态或切换筛选后，迟到的回跳校验不能�
   assert.equal(home.data.items[3].id, 4);
 });
 
-test("回跳校验期间收到的互动结果优先于较早的成功响应", async () => {
-  const { home, api, navigations } = homeFixture();
-  await home.onShow();
-  const pending = Promise.withResolvers();
-  api.request = () => pending.promise;
-  home.detail(tapCard(4));
-  const checking = home.onShow();
-  const latest = { id: 4, average: 5, commentCount: 1 };
-  navigations[0].events.engagementChanged(latest);
-  pending.resolve({ id: 4, average: 0, commentCount: 0 });
-  await checking;
-  assert.deepEqual({ ...home.data.items[3] }, { ...latest, tags: ["校园"] });
-});
-
-test("迟到的评分只改均分，返回读取仍能更新评论数及卡片正文", async () => {
+test("返回后收到写入确认会重读当前卡片，忽略更早开始的回跳校验", async () => {
   const { home, api, rows, navigations } = homeFixture();
   await home.onShow();
-  const pending = Promise.withResolvers();
-  api.request = () => pending.promise;
+  const oldRead = Promise.withResolvers();
+  const request = api.request;
   home.detail(tapCard(4));
-  const check = home.onShow();
-  const ratingSaved = { id: 4, average: 5 };
-  navigations[0].events.engagementChanged(ratingSaved);
-  pending.resolve({ ...rows[3], title: "更新后的标题", commentCount: 1 });
-  await check;
-  navigations[0].events.engagementChanged(ratingSaved);
-  assert.equal(home.data.items[3].average, 5);
-  assert.equal(home.data.items[3].commentCount, 1);
-  assert.equal(home.data.items[3].title, "更新后的标题");
+  api.request = () => oldRead.promise;
+  const checking = home.onShow();
+
+  Object.assign(rows[3], { title: "更新后的标题", average: 5, commentCount: 2 });
+  api.request = request;
+  await navigations[0].events.engagementChanged({ id: 4, average: 5, commentCount: 1 });
+  oldRead.resolve({ id: 4, average: 0, commentCount: 0 });
+  await checking;
+  assert.deepEqual({ ...home.data.items[3] }, rows[3]);
+});
+
+test("两人评分后迟到的五星回包不能覆盖筛选首页已读到的三分", async () => {
+  const { home, rows, requests, detailRequests, navigations } = homeFixture();
+  await home.tag({ currentTarget: { dataset: { tag: "校园" } } });
+  await home.onReachBottom();
+  home.detail(tapCard(14));
+  rows[13].average = 3; // 第一位读者评 5 星，第二位评 1 星。
+  await home.onShow();
+  assert.equal(home.data.items[13].average, 3);
+
+  const late = navigations[0].events.engagementChanged({ id: 14, average: 5 });
+  assert.equal(home.data.items[13].average, 3);
+  await late;
+  assert.equal(home.data.items[13].average, 3);
+  assert.equal(home.data.page, 2);
+  assert.deepEqual(requests, [1, 2]);
+  assert.deepEqual(detailRequests, [14, 14]);
 });
 
 test("同一动态再次打开后，旧详情的评分回包或下架事件会重新核对当前值", async () => {

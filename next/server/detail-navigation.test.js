@@ -12,11 +12,12 @@ const failure = (statusCode, message) => ({ statusCode, data: { message } });
 // 执行小程序页面和请求适配器，测试显式控制各个 HTTP 响应的到达顺序。
 function openDetail(respond) {
   const events = [];
+  const notices = [];
   const storage = new Map([["moment-token", "test-token"]]);
   const wx = {
     async request(options) {
       const { pathname, search } = new URL(options.url);
-      const response = await respond(options.method, pathname.slice("/api".length) + search);
+      const response = await respond(options.method, pathname.slice("/api".length) + search, options);
       if (response) options.success(response);
       else options.fail();
     },
@@ -24,7 +25,7 @@ function openDetail(respond) {
     setStorageSync: (key, value) => storage.set(key, value),
     navigateTo() {},
     showModal: async () => ({ confirm: true }),
-    showToast() {},
+    showToast: options => notices.push(options.title),
   };
   const module = { exports: {} };
   vm.runInNewContext(source("api.js"), { module, wx, getApp: () => ({ globalData: { api: "http://localhost" } }) });
@@ -34,7 +35,7 @@ function openDetail(respond) {
   });
   detail.setData = patch => Object.assign(detail.data, patch);
   detail.getOpenerEventChannel = () => ({ emit: (name, data) => events.push({ name, ...data }) });
-  return { detail, events, storage };
+  return { detail, events, storage, notices };
 }
 
 test("离开详情后，在途的旧摘要和旧 404 均不再回传给首页", async () => {
@@ -262,6 +263,7 @@ test("从登录页返回重新核对可见性，成功或取消时都移除已�
     await detail.onLoad({ id: "7" });
     detail.onShow();
     await detail.rate({ currentTarget: { dataset: { n: 3 } } });
+    detail.onHide();
     if (completed) {
       storage.set("moment-token", "new-token");
       storage.set("moment-user", { id: 9, role: "USER" });
@@ -273,6 +275,42 @@ test("从登录页返回重新核对可见性，成功或取消时都移除已�
     assert.equal(detail.data.error, "内容不存在或已下架");
     assert.equal(events.at(-1).name, "postUnavailable");
   }
+});
+
+test("切回前台重新核对详情，断网后保留草稿，延迟的旧分页不能恢复已下架的内容", async () => {
+  let response = ok(post(3));
+  let postReads = 0;
+  const oldPage = Promise.withResolvers();
+  const { detail, events } = openDetail((_method, url) => {
+    if (url === "/posts/7") {
+      postReads++;
+      return response;
+    }
+    return url.endsWith("?page=2") ? oldPage.promise : ok(comments([3, 2], 3));
+  });
+  const opening = detail.onLoad({ id: "7" });
+  await detail.onShow();
+  await opening;
+  assert.equal(postReads, 1);
+  detail.input({ detail: { value: "先留着这个草稿" } });
+  const paging = detail.onReachBottom();
+  detail.onHide();
+  response = null;
+  const resume = detail.onShow();
+  assert.equal(detail.data.post, null);
+  assert.equal(detail.data.comments.length, 0);
+  await resume;
+  assert.match(detail.data.error, /连接失败/);
+  assert.equal(detail.data.body, "先留着这个草稿");
+  response = failure(404, "内容不存在或已下架");
+  await detail.load();
+  oldPage.resolve(ok(comments([1], 3, 2)));
+  await paging;
+  assert.equal(detail.data.post, null);
+  assert.equal(detail.data.comments.length, 0);
+  assert.equal(detail.data.body, "先留着这个草稿");
+  assert.equal(detail.data.error, "内容不存在或已下架");
+  assert.deepEqual(events.at(-1), { name: "postUnavailable", id: 7 });
 });
 
 test("再次进入并确认新评分后，旧评分的失败响应不能撤回卡片", async () => {
@@ -301,4 +339,110 @@ test("再次进入并确认新评分后，旧评分的失败响应不能撤回�
   await older;
   assert.equal(events.some(event => event.name === "postUnavailable"), false);
   assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 5 });
+});
+
+test("新评分断网后，旧页面已提交成功的评分仍通知首页核对", async () => {
+  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  let writes = 0;
+  const { detail: first, events } = openDetail((method, url) => {
+    if (method !== "PUT") return url === "/posts/7" ? ok(post(0)) : ok(comments([], 0));
+    if (++writes === 1) {
+      sent.resolve();
+      return delayed.promise;
+    }
+    return null;
+  });
+  const second = { ...first, data: { ...first.data } };
+  second.setData = patch => Object.assign(second.data, patch);
+  await first.onLoad({ id: "7" });
+  const older = first.rate({ currentTarget: { dataset: { n: 1 } } });
+  await sent.promise;
+  first.onUnload();
+  await second.onLoad({ id: "7" });
+  await second.rate({ currentTarget: { dataset: { n: 5 } } });
+  second.onUnload();
+
+  const count = events.length;
+  delayed.resolve(ok({ ...post(0), average: 1, myScore: 1, ratingCount: 1 }));
+  await older;
+  assert.deepEqual(events.slice(count), [{ name: "engagementChanged", id: 7, average: 1 }]);
+});
+
+test("详情回到前台后，迟到的旧评分响应不能盖过两位读者的最新均分", async () => {
+  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  let current = { ...post(0), average: 0, ratingCount: 0, myScore: 0 };
+  const { detail, events } = openDetail((method, url) => {
+    if (method === "PUT") {
+      sent.resolve();
+      return delayed.promise;
+    }
+    return url === "/posts/7" ? ok(current) : ok(comments([], 0));
+  });
+  await detail.onLoad({ id: "7" });
+  detail.onShow();
+  const pending = detail.rate({ currentTarget: { dataset: { n: 5 } } });
+  await sent.promise;
+  detail.onHide();
+  current = { ...current, average: 3, ratingCount: 2, myScore: 5 };
+  await detail.onShow();
+  assert.equal(detail.data.post.average, 3);
+
+  const count = events.length;
+  delayed.resolve(ok({ ...current, average: 5, ratingCount: 1 }));
+  await pending;
+  assert.equal(detail.data.post.average, 3);
+  assert.equal(detail.data.post.ratingCount, 2);
+  assert.equal(detail.data.score, 5);
+  assert.deepEqual(events.slice(count).map(event => event.average), [3]);
+});
+
+test("退出详情后首笔评分超时，原序号恢复写入，后续被 503 拒绝的评分不重试", async () => {
+  const sent = Promise.withResolvers(), timeout = Promise.withResolvers();
+  const writes = [];
+  const { detail: first, events } = openDetail((method, url, { data, header }) => {
+    if (method !== "PUT") return url === "/posts/7" ? ok(post(0)) : ok(comments([], 0));
+    writes.push({ ...data, token: header.Authorization });
+    if (writes.length === 1) {
+      sent.resolve();
+      return timeout.promise;
+    }
+    if (data.score === 5) return failure(503, "服务暂不可用");
+    return ok({ average: 1, ratingCount: 1, myScore: 1 });
+  });
+  const second = { ...first, data: { ...first.data } };
+  second.setData = patch => Object.assign(second.data, patch);
+  await first.onLoad({ id: "7" });
+  const older = first.rate({ currentTarget: { dataset: { n: 1 } } });
+  await sent.promise;
+  first.onUnload();
+  await second.onLoad({ id: "7" });
+  await second.rate({ currentTarget: { dataset: { n: 5 } } });
+  second.onUnload();
+  timeout.resolve(null);
+  await older;
+
+  assert.deepEqual(writes.map(write => write.score), [1, 5, 1]);
+  assert.deepEqual(writes[0], writes[2]);
+  assert.ok(writes[1].sequence > writes[0].sequence);
+  assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 1 });
+});
+
+test("评分多次失联后提示手动同步，业务拒绝或换账号都不自动重发", async () => {
+  for (const outcome of ["offline", "invalid", "server", "switch"]) {
+    const writes = [];
+    const { detail, storage, notices, events } = openDetail((method, url, { header }) => {
+      if (method !== "PUT") return url === "/posts/7" ? ok(post(0)) : ok(comments([], 0));
+      writes.push(header.Authorization);
+      if (outcome === "switch") storage.set("moment-token", "second-token");
+      if (outcome === "invalid") return failure(400, "评分无效");
+      if (outcome === "server") return failure(503, "暂时不可用");
+      detail.onUnload();
+      return null;
+    });
+    await detail.onLoad({ id: "7" });
+    await detail.rate({ currentTarget: { dataset: { n: 1 } } });
+    assert.deepEqual(writes, Array(outcome === "offline" ? 2 : 1).fill("Bearer test-token"));
+    assert.equal(notices.some(text => text.includes("刷新查看或重新评分")), outcome === "offline");
+    assert.equal(events.some(e => e.name === "ratingUnconfirmed"), outcome === "offline");
+  }
 });

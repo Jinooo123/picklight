@@ -26,7 +26,7 @@ function request(url, method = "GET", data) {
           reject(error);
         }
       },
-      fail: () => reject(Error("连接失败，请检查服务地址与网络")),
+      fail: () => reject(Object.assign(Error("连接失败，请检查服务地址与网络"), { transportFailure: true })),
     });
   });
 }

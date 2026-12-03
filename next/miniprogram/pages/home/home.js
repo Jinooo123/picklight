@@ -1,5 +1,6 @@
 const a = require("../../api");
 const PAGE_SIZE = 10;
+const NAVIGATION_TIMEOUT_MS = 1000;
 
 function markSelected(tags, selectedTags) {
   return tags.map(tag => ({ ...tag, selected: selectedTags.includes(tag.name) }));
@@ -21,9 +22,14 @@ Page({
     loading: false,
     error: "",
   },
+  onHide() {
+    this.hidden = true;
+  },
   onShow() {
+    this.hidden = false;
     if (this.lastVisit?.inDetail) {
       this.lastVisit.inDetail = false;
+      this.lastVisit.openingUntil = 0;
       return this.checkReturnedPost(this.lastVisit.id);
     }
     return this.load();
@@ -182,21 +188,24 @@ Page({
     return this.load(lastPage);
   },
   detail(e) {
-    if (this.lastVisit?.inDetail) return;
+    const now = Date.now();
+    if (this.hidden || now < (this.lastVisit?.openingUntil || 0)) return;
     const id = Number(e.currentTarget.dataset.id);
-    const visit = { id, inDetail: true };
+    // 转场中防连点。若系统忽略导航也未回调，首页仍能再次打开卡片。
+    const visit = { id, inDetail: true, openingUntil: now + NAVIGATION_TIMEOUT_MS };
     this.lastVisit = visit;
     this.returnChecks?.delete(id);
     wx.navigateTo({
       url: "/pages/detail/detail?id=" + id,
       events: {
+        ratingUnconfirmed: () => this.checkReturnedPost(id),
         postUnavailable: () => {
           if (this.lastVisit !== visit) return this.checkReturnedPost(id);
           return this.removeUnavailable(id);
         },
         engagementChanged: post => {
-          // 旧详情页的写入可能已由更新的访问覆盖，重新读取当前值。
-          if (this.lastVisit !== visit) return this.checkReturnedPost(id);
+          // 回到首页后，写入响应里的均分可能比首页已经读到的值更旧。
+          if (this.lastVisit !== visit || !visit.inDetail) return this.checkReturnedPost(id);
           const check = this.returnChecks?.get(post.id);
           if (check) check.updates = { ...check.updates, ...post };
           this.updateCard(post);
@@ -206,6 +215,7 @@ Page({
         if (this.lastVisit === visit) this.lastVisit = null;
         a.report(error);
       },
+      complete: () => { visit.openingUntil = 0; },
     });
   },
   publish() {
