@@ -571,13 +571,65 @@ test("游客登录回到第二页的详情，评分取消零写入，非法评�
   assert.equal(listRequests.length, countBeforeBack);
 
   home.detail({ currentTarget: { dataset: { id: card.id } } });
-  await req("/posts/" + card.id, "DELETE", undefined, author.token);
-  await detail.load();
-  assert.equal(detail.data.post, null);
+  await detail.onLoad({ id: String(card.id) });
+  assert.equal((await req("/posts/" + card.id, "DELETE", undefined, author.token)).status, 200);
+  // 作者删除时读者仍停在详情；直接返回，没有详情刷新可以预先通知首页。
   wx.navigateBack();
   await home.onShow();
   assert.equal(home.data.items.some(item => item.id === card.id), false);
   assert.equal(home.data.total, 11);
+  assert.equal(home.data.page, 2);
+});
+
+test("迟到的首页刷新不能覆盖已确认的评分和评论，返回时断网仍保留互动结果", async (t) => {
+  const { base, signup, req } = await fixture(t);
+  const author = await signup("author");
+  const { data: item } = await req("/posts", "POST", post, author.token);
+  const { page: home, api, app, wx } = nativeHome(base, await signup("reader"));
+  let navigation;
+  wx.navigateTo = options => { navigation = options; };
+  wx.showModal = async () => ({ confirm: true });
+  wx.showToast = () => {};
+  const detail = nativePage("detail", api, wx, app);
+  detail.getOpenerEventChannel = () => ({ emit: (name, data) => navigation.events[name](data) });
+  await home.onShow();
+
+  const tagsRequested = Promise.withResolvers();
+  const releaseTags = Promise.withResolvers();
+  const detailPath = "/posts/" + item.id;
+  let offline = false;
+  const request = api.request;
+  api.request = async (path, method, data) => {
+    if (offline) throw Error("连接失败");
+    const response = await request(path, method, data);
+    if (path === "/tags") {
+      tagsRequested.resolve();
+      await releaseTags.promise;
+    }
+    if (method === "PUT" && path === detailPath + "/rating") offline = true;
+    return response;
+  };
+  const refresh = home.onPullDownRefresh();
+  await tagsRequested.promise;
+  try {
+    home.detail({ currentTarget: { dataset: { id: item.id } } });
+    await detail.onLoad({ id: String(item.id) });
+    detail.input({ detail: { value: "页面刷新期间发表的评论" } });
+    await detail.send();
+    await detail.rate({ currentTarget: { dataset: { n: 5 } } });
+    assert.equal(detail.data.post.average, 5);
+    assert.equal(detail.data.post.ratingCount, 1);
+  } finally {
+    releaseTags.resolve();
+    await refresh;
+  }
+
+  const summary = () => [home.data.items[0].average, home.data.items[0].commentCount];
+  assert.deepEqual(summary(), [5, 1]);
+  await home.onShow();
+  assert.deepEqual(summary(), [5, 1]);
+  const stored = (await req(detailPath)).data;
+  assert.deepEqual([stored.average, stored.ratingCount, stored.commentCount], [5, 1, 1]);
 });
 
 test("原生发现页多标签和日期取交集，筛选后分页、移除单项和空结果重置", async (t) => {

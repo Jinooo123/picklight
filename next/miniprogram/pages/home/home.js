@@ -21,9 +21,9 @@ Page({
     error: "",
   },
   onShow() {
-    if (this.returningFromDetail) {
-      this.returningFromDetail = false;
-      return;
+    if (this.lastVisit?.inDetail) {
+      this.lastVisit.inDetail = false;
+      return this.checkReturnedPost(this.lastVisit.id);
     }
     return this.load();
   },
@@ -61,8 +61,13 @@ Page({
     const requestId = (this.requestId || 0) + 1;
     this.requestId = requestId;
     this.failedPage = null;
+    if (page === 1) {
+      this.returnChecks?.clear();
+      if (!this.lastVisit?.inDetail) this.lastVisit = null;
+    }
     const { from, to } = this.data;
     if (from && to && from > to) {
+      this.listUpdates = null;
       this.setData({
         invalidDateRange: true, loading: false, error: "",
         items: [], total: 0, page: 1,
@@ -70,6 +75,9 @@ Page({
       wx.stopPullDownRefresh();
       return;
     }
+    // 只保留本次列表读取期间收到的互动更新，下次刷新仍以服务端列表为准。
+    const updates = new Map();
+    this.listUpdates = updates;
     this.setData({ invalidDateRange: false, loading: true, error: "" });
     try {
       const query = [
@@ -83,8 +91,11 @@ Page({
       if (requestId !== this.requestId) return;
       const previous = page > 1 ? this.data.items : [];
       const seen = new Set(previous.map((item) => item.id));
+      const incoming = b.items.filter(item => !seen.has(item.id)).map(item => ({
+        ...a.post(item), ...updates.get(item.id),
+      }));
       this.setData({
-        items: previous.concat(b.items.filter((item) => !seen.has(item.id)).map(a.post)),
+        items: previous.concat(incoming),
         total: b.total,
         page,
         tags,
@@ -96,6 +107,7 @@ Page({
       }
     } finally {
       if (requestId === this.requestId) {
+        this.listUpdates = null;
         this.setData({ loading: false });
         wx.stopPullDownRefresh();
       }
@@ -112,7 +124,34 @@ Page({
     if (this.data.page * PAGE_SIZE < this.data.total)
       return this.load(this.data.page + 1);
   },
+  updateEngagement({ id, average, commentCount }) {
+    this.listUpdates?.set(id, { average, commentCount });
+    const index = this.data.items.findIndex(item => item.id === id);
+    if (index < 0) return;
+    this.setData({
+      [`items[${index}].average`]: average,
+      [`items[${index}].commentCount`]: commentCount,
+    });
+  },
+  async checkReturnedPost(id) {
+    if (!this.data.items.some(item => item.id === id)) return;
+    if (!this.returnChecks) this.returnChecks = new Map();
+    const check = { receivedUpdate: false };
+    this.returnChecks.set(id, check);
+    try {
+      const post = await a.request("/posts/" + id);
+      if (this.returnChecks.get(id) === check && !check.receivedUpdate) this.updateEngagement(post);
+    } catch (error) {
+      if (error.statusCode === 404 && this.returnChecks.get(id) === check) {
+        if (check.receivedUpdate) return this.checkReturnedPost(id);
+        return this.removeUnavailable(id);
+      }
+    } finally {
+      if (this.returnChecks.get(id) === check) this.returnChecks.delete(id);
+    }
+  },
   removeUnavailable(id) {
+    this.returnChecks?.delete(Number(id));
     const items = this.data.items.filter(item => String(item.id) !== String(id));
     if (items.length === this.data.items.length) return;
     const total = this.data.total - 1;
@@ -122,23 +161,28 @@ Page({
     return this.load(lastPage);
   },
   detail(e) {
-    if (this.returningFromDetail) return;
-    this.returningFromDetail = true;
+    if (this.lastVisit?.inDetail) return;
+    const id = Number(e.currentTarget.dataset.id);
+    const visit = { id, inDetail: true };
+    this.lastVisit = visit;
+    this.returnChecks?.delete(id);
     wx.navigateTo({
-      url: "/pages/detail/detail?id=" + e.currentTarget.dataset.id,
+      url: "/pages/detail/detail?id=" + id,
       events: {
-        postUnavailable: ({ id }) => this.removeUnavailable(id),
-        engagementChanged: ({ id, average, commentCount }) => {
-          const index = this.data.items.findIndex(item => item.id === id);
-          if (index < 0) return;
-          this.setData({
-            [`items[${index}].average`]: average,
-            [`items[${index}].commentCount`]: commentCount,
-          });
+        postUnavailable: () => {
+          if (this.lastVisit !== visit) return this.checkReturnedPost(id);
+          return this.removeUnavailable(id);
+        },
+        engagementChanged: post => {
+          // 旧详情页的写入可能已由更新的访问覆盖，重新读取当前值。
+          if (this.lastVisit !== visit) return this.checkReturnedPost(id);
+          const check = this.returnChecks?.get(post.id);
+          if (check) check.receivedUpdate = true;
+          this.updateEngagement(post);
         },
       },
       fail: (error) => {
-        this.returningFromDetail = false;
+        if (this.lastVisit === visit) this.lastVisit = null;
         a.report(error);
       },
     });

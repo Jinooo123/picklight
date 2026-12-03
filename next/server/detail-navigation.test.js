@@ -20,6 +20,7 @@ function openDetail(respond) {
       else options.fail();
     },
     getStorageSync: () => "test-token",
+    showModal: async () => ({ confirm: true }),
     showToast() {},
   };
   const module = { exports: {} };
@@ -32,6 +33,136 @@ function openDetail(respond) {
   detail.getOpenerEventChannel = () => ({ emit: (name, data) => events.push({ name, ...data }) });
   return { detail, events };
 }
+
+test("离开详情后，在途的旧摘要和旧 404 均不再回传给首页", async () => {
+  for (const late of [ok(post(0)), failure(404, "内容不存在或已下架")]) {
+    const pending = Promise.withResolvers();
+    const calls = [];
+    const { detail, events } = openDetail((method, url) => {
+      calls.push(url);
+      return pending.promise;
+    });
+    const opening = detail.onLoad({ id: "7" });
+    detail.onUnload();
+    pending.resolve(late);
+    await opening;
+    assert.deepEqual(calls, ["/posts/7"]);
+    assert.deepEqual(events, []);
+    assert.equal(detail.data.post, null);
+  }
+});
+
+test("离开详情前提交的评分得到确认后仍回传写入结果", async () => {
+  const putStarted = Promise.withResolvers();
+  const written = Promise.withResolvers();
+  const { detail, events } = openDetail((method, url) => {
+    if (method === "PUT") {
+      putStarted.resolve();
+      return written.promise;
+    }
+    return url === "/posts/7" ? ok(post(0)) : ok(comments([], 0));
+  });
+  await detail.onLoad({ id: "7" });
+  const rate = detail.rate({ currentTarget: { dataset: { n: 5 } } });
+  await putStarted.promise;
+  detail.onUnload();
+  written.resolve(ok({ ...post(0), average: 5, ratingCount: 1, myScore: 5 }));
+  await rate;
+  assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 5, commentCount: 0 });
+});
+
+test("评分写入立即更新页面和首页，旧详情读取无法覆盖评分，新的读取仍可刷新均分", async () => {
+  const slowRead = Promise.withResolvers();
+  const ratings = { average: 4.5, ratingCount: 2, myScore: 5 };
+  let nextRead = ok(post(0));
+  let postReads = 0;
+  const { detail, events } = openDetail((method, url) => {
+    if (method === "PUT") return ok({ ...post(0), ...ratings });
+    if (url === "/posts/7") {
+      postReads++;
+      return nextRead;
+    }
+    return ok(comments([90], 1));
+  });
+  await detail.onLoad({ id: "7" });
+  nextRead = slowRead.promise;
+  const oldRefresh = detail.load();
+  nextRead = null; // 任何额外的详情请求此时都会断网。
+  await detail.rate({ currentTarget: { dataset: { n: 5 } } });
+  assert.equal(postReads, 2);
+  for (const [key, value] of Object.entries(ratings)) assert.equal(detail.data.post[key], value);
+  assert.equal(events.at(-1).average, 4.5);
+  slowRead.resolve(ok({ ...post(1), ratingCount: 1 }));
+  await oldRefresh;
+  assert.equal(detail.data.post.average, 4.5);
+  assert.equal(detail.data.post.ratingCount, 2);
+  assert.equal(detail.data.score, 5);
+  assert.equal(detail.data.post.commentCount, 1);
+  assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 4.5, commentCount: 1 });
+
+  nextRead = ok({ ...post(1), ...ratings, average: 4, ratingCount: 3 });
+  await detail.load();
+  assert.equal(detail.data.post.average, 4);
+  assert.equal(detail.data.post.ratingCount, 3);
+});
+
+test("慢速首屏与点击重试期间显示加载提示，404 后迟到的评分响应不恢复动态", async () => {
+  const pendingRead = Promise.withResolvers();
+  const savedRating = Promise.withResolvers();
+  const putStarted = Promise.withResolvers();
+  let nextRead = pendingRead.promise;
+  const { detail, events } = openDetail((method, url) => {
+    if (method === "PUT") {
+      putStarted.resolve();
+      return savedRating.promise;
+    }
+    return url === "/posts/7" ? nextRead : ok(comments([], 0));
+  });
+  assert.match(source("pages/detail/detail.wxml"), /wx:if="{{!post && !error}}"[^>]*>正在加载详情/);
+  const first = detail.onLoad({ id: "7" });
+  assert.equal(detail.data.post, null);
+  assert.equal(detail.data.error, "");
+  pendingRead.resolve(null);
+  await first;
+  assert.match(detail.data.error, /连接失败/);
+  nextRead = ok(post(0));
+  const retry = detail.load();
+  assert.equal(detail.data.post, null);
+  assert.equal(detail.data.error, "");
+  await retry;
+  assert.equal(detail.data.post.id, 7);
+
+  const rate = detail.rate({ currentTarget: { dataset: { n: 5 } } });
+  await putStarted.promise;
+  nextRead = failure(404, "内容不存在或已下架");
+  await detail.load();
+  savedRating.resolve(ok({ ...post(0), average: 5, myScore: 5, ratingCount: 1 }));
+  await rate;
+  assert.equal(detail.data.post, null);
+  assert.equal(events.at(-1).name, "postUnavailable");
+});
+
+test("评论请求期间重新输入同文仍保留草稿，没有再编辑的草稿正常清空", async () => {
+  const savedComment = Promise.withResolvers();
+  let response = savedComment.promise;
+  const { detail } = openDetail((method, url) => {
+    if (method === "POST") return response;
+    return url === "/posts/7" ? ok(post(1)) : ok(comments([1], 1));
+  });
+  await detail.onLoad({ id: "7" });
+  const input = value => detail.input({ detail: { value } });
+  input("同意");
+  const send = detail.send();
+  input("");
+  input("同");
+  input("同意");
+  savedComment.resolve(ok(null));
+  await send;
+  assert.equal(detail.data.body, "同意");
+  response = ok(null);
+  await detail.send();
+  assert.equal(detail.data.body, "");
+});
 
 test("评论写入后详情断网，重试取到最新摘要即回填首页", async () => {
   let count = 0;

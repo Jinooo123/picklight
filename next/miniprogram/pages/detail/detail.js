@@ -16,12 +16,21 @@ Page({
     this.id = o.id;
     return this.load();
   },
+  onUnload() {
+    // 返回首页会重新读取当前卡片，离开前发出的读取结果已经过期。
+    this.readVersion = (this.readVersion || 0) + 1;
+  },
   onShow() {
     const u = wx.getStorageSync("moment-user");
     this.setData({ userId: u ? u.id : null, role: u ? u.role : "" });
   },
   notifyHome(name, details) {
     this.getOpenerEventChannel?.()?.emit?.(name, details);
+  },
+  showPost(post) {
+    this.setData({ post, score: post.myScore });
+    const { id, average, commentCount } = post;
+    this.notifyHome("engagementChanged", { id, average, commentCount });
   },
   handleUnavailable(error) {
     if (error.statusCode !== 404) return false;
@@ -34,14 +43,17 @@ Page({
   },
   async load() {
     const version = (this.readVersion || 0) + 1;
+    const savedRating = this.savedRating;
     this.readVersion = version;
     this.readingComments = true;
+    if (this.data.error) this.setData({ error: "" });
     try {
       const p = await a.request("/posts/" + this.id);
       if (this.readVersion !== version) return;
-      this.setData({ post: a.post(p), score: p.myScore });
-      const { id, average, commentCount } = p;
-      this.notifyHome("engagementChanged", { id, average, commentCount });
+      const post = a.post(p);
+      // 此次 GET 发出后确认的评分比返回的评分快照更新。
+      if (this.savedRating !== savedRating) Object.assign(post, this.savedRating);
+      this.showPost(post);
       const c = await a.request("/posts/" + this.id + "/comments");
       if (this.readVersion !== version) return;
       this.hasMoreComments = c.page * c.pageSize < c.total;
@@ -78,6 +90,7 @@ Page({
     }
   },
   input(e) {
+    this.draftRevision = (this.draftRevision || 0) + 1;
     this.setData({ body: e.detail.value });
   },
   async rate(e) {
@@ -92,9 +105,10 @@ Page({
         cancelText: "取消",
       });
       if (!answer.confirm) return;
-      await a.request("/posts/" + this.id + "/rating", "PUT", { score: n });
-      this.setData({ score: n });
-      await this.load();
+      const { average, ratingCount, myScore } = await a.request("/posts/" + this.id + "/rating", "PUT", { score: n });
+      if (!this.data.post) return;
+      this.savedRating = { average, ratingCount, myScore };
+      this.showPost({ ...this.data.post, ...this.savedRating });
       wx.showToast({ title: "评分已保存" });
     } catch (e) {
       if (!this.handleUnavailable(e)) a.report(e);
@@ -104,8 +118,8 @@ Page({
   },
   async send() {
     if (!a.login() || this.data.busy) return;
-    const draft = this.data.body;
-    const body = draft.trim();
+    const draftRevision = this.draftRevision;
+    const body = this.data.body.trim();
     if (!body || body.length > 500) {
       a.report(new Error("请填写 1-500 字内容"));
       return;
@@ -113,7 +127,7 @@ Page({
     this.setData({ busy: true });
     try {
       await a.request("/posts/" + this.id + "/comments", "POST", { body });
-      if (this.data.body === draft) this.setData({ body: "" });
+      if (this.draftRevision === draftRevision) this.setData({ body: "" });
       await this.load();
     } catch (e) {
       if (!this.handleUnavailable(e)) a.report(e);
