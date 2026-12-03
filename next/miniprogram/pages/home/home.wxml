@@ -10,6 +10,7 @@
   <button wx:for="{{tags}}" wx:key="name" size="mini" class="chip filter-button {{item.selected ? 'is-selected' : ''}}"
     data-tag="{{item.name}}" bindtap="tag" aria-label="{{item.name}}{{item.selected ? '，已选' : ''}}"># {{item.name}}</button>
 </view>
+<button wx:if="{{tagError}}" class="secondary" bindtap="loadTags">标签加载失败，点击重试</button>
 <block wx:if="{{appliedQuery || from || to || selectedTags.length}}">
   <view class="label">当前筛选</view>
   <view class="tags">

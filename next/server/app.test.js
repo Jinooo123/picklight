@@ -115,6 +115,9 @@ test("发布编辑检索分页、归属检查与敏感词拦截", async (t) => {
     (await req("/posts?tag=" + encodeURIComponent("校园"))).data.total,
     1,
   );
+  assert.equal((await req("/posts?id=" + p.id + "&tag=校园")).data.items[0].id, p.id);
+  assert.equal((await req("/posts?id=" + p.id + "&tag=不存在")).data.total, 0);
+  assert.equal((await req("/posts?id=invalid")).status, 400);
   assert.equal((await req("/posts?q=nonexistent")).data.total, 0);
   assert.equal((await req("/posts?page=0")).status, 400);
   assert.equal(
@@ -191,6 +194,29 @@ test("评分 upsert、非法值、自评及评论删除权限", async (t) => {
     200,
   );
 });
+test("统计表写入失败时，登录、发布、评分与评论仍返回已提交的业务结果", async (t) => {
+  const { req, signup, db } = await fixture(t);
+  const author = await signup("author");
+  const log = t.mock.method(console, "error", () => {});
+  db.exec(`CREATE TRIGGER reject_event BEFORE INSERT ON events
+    BEGIN SELECT RAISE(ABORT, 'event unavailable'); END`);
+  const reader = await signup("reader");
+  assert.equal((await req("/me", "GET", null, reader.token)).data.id, reader.user.id);
+  const published = await req("/posts", "POST", post, author.token);
+  assert.equal(published.status, 200);
+  const route = "/posts/" + published.data.id;
+  assert.equal((await req(route + "/rating", "PUT", { score: 5 }, reader.token)).status, 200);
+  assert.equal((await req(route + "/comments", "POST", { body: "一次回应" }, reader.token)).status, 200);
+  const stored = (await req(route, "GET", null, reader.token)).data;
+  assert.deepEqual([stored.myScore, stored.ratingCount, stored.commentCount], [5, 1, 1]);
+
+  const failures = log.mock.calls.map(call => call.arguments[1]);
+  assert.deepEqual(failures.map(f => f.action), ["LOGIN", "POST_CREATE", "RATING_UPSERT", "COMMENT_CREATE"]);
+  assert.equal(new Set(failures.map(f => f.eventId)).size, 4);
+  assert.ok(failures.every(f => f.eventId && f.code && Number.isInteger(f.sqliteCode)));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM events").get().n, 1);
+});
+
 test("后台治理、旧会话失效、内容下架及七日统计", async (t) => {
   const { req, signup, db } = await fixture(t),
     a = await signup("alice"),
@@ -325,7 +351,8 @@ function nativeHome(base, u) {
     removeStorageSync: (k) => delete store[k],
     stopPullDownRefresh() {},
     request(o) {
-      if (o.url.includes("/posts?")) listRequests.push(o.url);
+      const url = new URL(o.url);
+      if (url.pathname === "/api/posts" && !url.searchParams.has("id")) listRequests.push(o.url);
       fetch(o.url, {
         method: o.method,
         headers: { "Content-Type": "application/json", ...o.header },
@@ -549,20 +576,22 @@ test("游客登录回到第二页的详情，评分取消零写入，非法评�
   assert.equal(modalCount, 3);
   assert.equal(writes("PUT", "/rating"), 2);
 
-  for (const body of ["", "  ", "字".repeat(501)]) {
+  for (const body of ["", "  ", "字".repeat(501), "𠮷".repeat(501), "㍿".repeat(126)]) {
     detail.input({ detail: { value: body } });
     await detail.send();
     assert.equal(notices.at(-1), "请填写 1-500 字内容");
     assert.equal(detail.data.body, body);
+    assert.equal((await req("/posts/" + card.id + "/comments", "POST", { body }, reader.token)).status, 400);
   }
   assert.equal(writes("POST", "/comments"), 0);
-  for (const body of ["好", "界".repeat(500)]) {
+  const validBodies = ["好", "界".repeat(500), "界".repeat(499) + "𠮷", "㍿".repeat(125)];
+  for (const body of validBodies) {
     detail.input({ detail: { value: body } });
     await detail.send();
-    assert.equal(detail.data.comments[0].body, body);
+    assert.equal(detail.data.comments[0].body, body.normalize("NFKC"));
   }
-  assert.equal(writes("POST", "/comments"), 2);
-  assert.equal(card.commentCount, 2);
+  assert.equal(writes("POST", "/comments"), validBodies.length);
+  assert.equal(home.data.items.find(item => item.id === card.id).commentCount, validBodies.length);
   const countBeforeBack = listRequests.length;
   wx.navigateBack();
   await home.onShow();
@@ -745,4 +774,94 @@ test("顶部关键词搜索覆盖标签，用户和权限边界保持不变", as
     1,
   );
   assert.equal((await req("/posts?q=not-found")).data.total, 0);
+});
+
+test("跨详情重新评分，先确认的请求晚到时保留最新分数", async t => {
+  const { base, signup, req, db } = await fixture(t);
+  const author = await signup("author");
+  const reader = await signup("reader");
+  const { data: item } = await req("/posts", "POST", post, author.token);
+  const { api, wx } = nativeHome(base, reader);
+  wx.showToast = () => {};
+  wx.showModal = async () => ({ confirm: true });
+  const path = "/posts/" + item.id;
+  const sent = Promise.withResolvers(), release = Promise.withResolvers();
+  const request = api.request;
+  const sequences = [];
+  api.request = async (url, method, data) => {
+    if (method === "PUT") {
+      sequences.push(data.sequence);
+      if (data.score === 1) {
+        sent.resolve();
+        await release.promise;
+      }
+    }
+    return request(url, method, data);
+  };
+  const open = async () => {
+    const detail = nativePage("detail", api, wx);
+    await detail.onLoad({ id: item.id });
+    return detail;
+  };
+  const tap = n => ({ currentTarget: { dataset: { n } } });
+  const first = await open();
+  const late = first.rate(tap(1));
+  await sent.promise;
+  first.onUnload();
+  try {
+    const second = await open();
+    await second.rate(tap(5));
+    assert.equal(second.data.post.myScore, 5);
+    assert.ok(sequences[1] > sequences[0]);
+  } finally {
+    release.resolve();
+    await late;
+  }
+  const saved = (await req(path, "GET", undefined, reader.token)).data;
+  assert.deepEqual([saved.myScore, saved.average, saved.ratingCount], [5, 5, 1]);
+  assert.equal(db.prepare("SELECT count(*) n FROM events WHERE action='RATING_UPSERT'").get().n, 1);
+  const legacy = await req(path + "/rating", "PUT", { score: 3 }, reader.token);
+  assert.equal(legacy.data.myScore, 3);
+  const repeated = await req(path + "/rating", "PUT", { score: 5, sequence: sequences[1] }, reader.token);
+  assert.equal(repeated.data.myScore, 3);
+});
+
+test("评论回包丢失后重试只发布一次，主动新写同文仍可发布", async t => {
+  const { base, signup, req, db } = await fixture(t);
+  const author = await signup("author");
+  const reader = await signup("reader");
+  const { data: item } = await req("/posts", "POST", post, author.token);
+  const url = "/posts/" + item.id + "/comments";
+  const { api, wx } = nativeHome(base, reader);
+  wx.showToast = () => {};
+  const detail = nativePage("detail", api, wx);
+  await detail.onLoad({ id: item.id });
+  const request = api.request;
+  const keys = [];
+  api.request = async (path, method, data) => {
+    const result = await request(path, method, data);
+    if (path === url && method === "POST") {
+      keys.push(data.requestId);
+      if (keys.length === 1) throw Error("已写入，回包丢失");
+    }
+    return result;
+  };
+  const compose = () => detail.input({ detail: { value: "同意" } });
+  compose();
+  await detail.send();
+  assert.equal(detail.data.body, "同意");
+  await detail.send();
+  assert.equal(detail.data.body, "");
+  assert.equal(detail.data.total, 1);
+  compose();
+  await detail.send();
+  assert.equal(detail.data.total, 2);
+  assert.equal(keys[0], keys[1]);
+  assert.notEqual(keys[1], keys[2]);
+  assert.equal((await req(url, "POST", { body: "不同", requestId: keys[0] }, reader.token)).status, 409);
+  assert.equal(db.prepare("SELECT count(*) n FROM events WHERE action='COMMENT_CREATE'").get().n, 2);
+  const oldest = detail.data.comments.at(-1);
+  await req("/comments/" + oldest.id, "DELETE", undefined, reader.token);
+  await req(url, "POST", { body: "同意", requestId: keys[0] }, reader.token);
+  assert.equal((await req(url)).data.total, 1);
 });

@@ -9,6 +9,7 @@ Page({
   data: {
     items: [],
     tags: [],
+    tagError: "",
     q: "",
     appliedQuery: "",
     selectedTags: [],
@@ -57,6 +58,26 @@ Page({
     this.setData({ ...changes, items: [], total: 0, page: 1 });
     return this.load();
   },
+  async loadTags() {
+    const version = (this.tagVersion || 0) + 1;
+    this.tagVersion = version;
+    this.setData({ tagError: "" });
+    try {
+      const tags = await a.request("/tags");
+      if (this.tagVersion === version)
+        this.setData({ tags: markSelected(tags, this.data.selectedTags) });
+    } catch (error) {
+      if (this.tagVersion === version) this.setData({ tagError: error.message });
+    }
+  },
+  postsPath(page) {
+    const { appliedQuery, from, to, selectedTags } = this.data;
+    const query = [
+      `page=${page}`, `pageSize=${PAGE_SIZE}`, `q=${encodeURIComponent(appliedQuery)}`,
+      `from=${from}`, `to=${to}`, ...selectedTags.map(tag => "tag=" + encodeURIComponent(tag)),
+    ];
+    return "/posts?" + query.join("&");
+  },
   async load(page = 1) {
     const requestId = (this.requestId || 0) + 1;
     this.requestId = requestId;
@@ -75,19 +96,13 @@ Page({
       wx.stopPullDownRefresh();
       return;
     }
-    // 只保留本次列表读取期间收到的互动更新，下次刷新仍以服务端列表为准。
+    // 只保留本次列表读取期间收到的卡片更新，下次刷新仍以服务端列表为准。
     const updates = new Map();
     this.listUpdates = updates;
     this.setData({ invalidDateRange: false, loading: true, error: "" });
+    const tagsReady = page === 1 ? this.loadTags() : null;
     try {
-      const query = [
-        `page=${page}`, `pageSize=${PAGE_SIZE}`, `q=${encodeURIComponent(this.data.appliedQuery)}`,
-        `from=${from}`, `to=${to}`,
-        ...this.data.selectedTags.map(t => `tag=${encodeURIComponent(t)}`),
-      ];
-      const b = await a.request("/posts?" + query.join("&"));
-      if (requestId !== this.requestId) return;
-      const tags = page > 1 ? this.data.tags : markSelected(await a.request("/tags"), this.data.selectedTags);
+      const b = await a.request(this.postsPath(page));
       if (requestId !== this.requestId) return;
       const previous = page > 1 ? this.data.items : [];
       const seen = new Set(previous.map((item) => item.id));
@@ -98,7 +113,6 @@ Page({
         items: previous.concat(incoming),
         total: b.total,
         page,
-        tags,
       });
     } catch (e) {
       if (requestId === this.requestId) {
@@ -111,6 +125,7 @@ Page({
         this.setData({ loading: false });
         wx.stopPullDownRefresh();
       }
+      await tagsReady;
     }
   },
   onPullDownRefresh() {
@@ -124,26 +139,32 @@ Page({
     if (this.data.page * PAGE_SIZE < this.data.total)
       return this.load(this.data.page + 1);
   },
-  updateEngagement({ id, average, commentCount }) {
-    this.listUpdates?.set(id, { average, commentCount });
+  updateCard({ id, ...changes }) {
+    if (this.listUpdates) this.listUpdates.set(id, { ...this.listUpdates.get(id), ...changes });
     const index = this.data.items.findIndex(item => item.id === id);
     if (index < 0) return;
-    this.setData({
-      [`items[${index}].average`]: average,
-      [`items[${index}].commentCount`]: commentCount,
-    });
+    const patch = {};
+    for (const [key, value] of Object.entries(changes)) patch[`items[${index}].${key}`] = value;
+    this.setData(patch);
   },
   async checkReturnedPost(id) {
     if (!this.data.items.some(item => item.id === id)) return;
     if (!this.returnChecks) this.returnChecks = new Map();
-    const check = { receivedUpdate: false };
+    const check = { updates: null };
     this.returnChecks.set(id, check);
     try {
-      const post = await a.request("/posts/" + id);
-      if (this.returnChecks.get(id) === check && !check.receivedUpdate) this.updateEngagement(post);
+      const { appliedQuery, from, to, selectedTags } = this.data;
+      const filtered = appliedQuery || from || to || selectedTags.length;
+      const post = filtered
+        ? (await a.request(this.postsPath(1) + "&id=" + id)).items[0]
+        : await a.request("/posts/" + id);
+      if (this.returnChecks.get(id) !== check) return;
+      if (post) return this.updateCard({ ...a.post(post), ...check.updates });
+      if (check.updates) return this.checkReturnedPost(id);
+      return this.removeUnavailable(id);
     } catch (error) {
       if (error.statusCode === 404 && this.returnChecks.get(id) === check) {
-        if (check.receivedUpdate) return this.checkReturnedPost(id);
+        if (check.updates) return this.checkReturnedPost(id);
         return this.removeUnavailable(id);
       }
     } finally {
@@ -177,8 +198,8 @@ Page({
           // 旧详情页的写入可能已由更新的访问覆盖，重新读取当前值。
           if (this.lastVisit !== visit) return this.checkReturnedPost(id);
           const check = this.returnChecks?.get(post.id);
-          if (check) check.receivedUpdate = true;
-          this.updateEngagement(post);
+          if (check) check.updates = { ...check.updates, ...post };
+          this.updateCard(post);
         },
       },
       fail: (error) => {

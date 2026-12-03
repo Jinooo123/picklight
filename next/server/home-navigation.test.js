@@ -8,7 +8,7 @@ const homeMarkup = readFileSync(new URL("../miniprogram/pages/home/home.wxml", i
 const tapCard = id => ({ currentTarget: { dataset: { id } } });
 
 function homeFixture() {
-  const rows = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, average: 0, commentCount: 0 }));
+  const rows = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, tags: ["校园"], average: 0, commentCount: 0 }));
   const requests = [];
   const detailRequests = [];
   const navigations = [];
@@ -28,9 +28,16 @@ function homeFixture() {
         return { ...row };
       }
       const query = new URL(path, "https://example.test").searchParams;
+      const matches = rows.filter(row => query.getAll("tag").every(tag => row.tags.includes(tag)));
+      if (query.has("id")) {
+        const id = Number(query.get("id"));
+        detailRequests.push(id);
+        const items = matches.filter(row => row.id === id);
+        return { items, total: items.length };
+      }
       const number = Number(query.get("page"));
       requests.push(number);
-      return { items: rows.slice((number - 1) * 10, number * 10).map(row => ({ ...row })), total: rows.length };
+      return { items: matches.slice((number - 1) * 10, number * 10).map(row => ({ ...row })), total: matches.length };
     },
     post: item => item,
     report: error => errors.push(error),
@@ -68,6 +75,78 @@ test("首页第三页断网后点击重试会补上第三页并保留前两页",
   assert.equal(home.data.page, 3);
   assert.equal(home.data.error, "");
   assert.equal(new Set(home.data.items.map(item => item.id)).size, 30);
+});
+
+test("标签请求单独失败时保留候选项并及时显示检索结果，重试只更新标签", async () => {
+  const { home, api, rows, requests } = homeFixture();
+  rows.slice(0, 3).forEach(row => row.tags.push("摄影"));
+  const tags = [{ name: "摄影" }, { name: "校园" }];
+  const request = api.request;
+  let response = Promise.resolve(tags);
+  api.request = path => path === "/tags" ? response : request(path);
+  await home.onShow();
+
+  const slowTags = Promise.withResolvers();
+  response = slowTags.promise;
+  const listReady = Promise.withResolvers();
+  const setData = home.setData;
+  home.setData = patch => {
+    setData(patch);
+    if (patch.loading === false) listReady.resolve();
+  };
+  const search = home.tag({ currentTarget: { dataset: { tag: "摄影" } } });
+  await listReady.promise;
+  assert.equal(home.data.total, 3);
+  assert.equal(home.data.items.length, 3);
+  slowTags.reject(Error("网络中断"));
+  await search;
+  assert.equal(home.data.error, "");
+  assert.equal(home.data.tagError, "网络中断");
+  assert.equal(home.data.items.length, 3);
+  assert.equal(home.data.tags.find(tag => tag.name === "摄影").selected, true);
+  assert.match(homeMarkup, /wx:if="{{tagError}}"[^>]+bindtap="loadTags"/);
+
+  response = Promise.resolve([...tags, { name: "随笔" }]);
+  await home.loadTags();
+  assert.equal(home.data.tagError, "");
+  assert.equal(home.data.tags.length, 3);
+  assert.deepEqual(requests, [1, 1]);
+});
+
+test("返回时在原筛选条件下核对一条动态，保留改名卡片并补齐不再匹配的卡片", async () => {
+  const { home, api, rows, requests, detailRequests } = homeFixture();
+  const query = "校园 + %";
+  await home.search({ detail: { value: query } });
+  await home.tag({ currentTarget: { dataset: { tag: "校园" } } });
+  await home.onReachBottom();
+  const request = api.request;
+  api.request = path => {
+    const params = new URL(path, "https://example.test").searchParams;
+    if (params.has("id")) {
+      assert.equal(params.get("q"), query);
+      assert.deepEqual(params.getAll("tag"), ["校园"]);
+    }
+    return request(path);
+  };
+  home.detail(tapCard(12));
+  Object.assign(rows[11], { title: "校园新标题", body: "已更正", tags: ["校园", "随笔"] });
+  await home.onShow();
+  assert.equal(home.data.items[11].title, "校园新标题");
+  assert.equal(home.data.items[11].body, "已更正");
+  assert.deepEqual(home.data.items[11].tags, ["校园", "随笔"]);
+  assert.equal(home.data.page, 2);
+  assert.equal(requests.length, 3);
+
+  home.detail(tapCard(12));
+  rows[11].tags = ["随笔"];
+  await home.onShow();
+  assert.equal(home.data.items.some(row => row.id === 12), false);
+  assert.equal(home.data.page, 2);
+  assert.equal(home.data.total, 29);
+  assert.equal(home.data.items.length, 20);
+  assert.equal(home.data.items.at(-1).id, 21);
+  assert.deepEqual(detailRequests, [12, 12]);
+  assert.deepEqual(requests, [1, 1, 2, 2]);
 });
 
 test("详情连点只发起一次导航，导航失败后允许再点，返回保留第二页", async () => {
@@ -110,25 +189,26 @@ test("已应用的互动更新优先于更早开始的列表刷新，断网返�
   const { home, api, rows, navigations } = homeFixture();
   await home.onShow();
   const request = api.request;
-  const reachedTags = Promise.withResolvers();
-  const releaseTags = Promise.withResolvers();
+  const listRead = Promise.withResolvers();
+  const releaseList = Promise.withResolvers();
   api.request = async path => {
-    if (path === "/tags") {
-      reachedTags.resolve();
-      await releaseTags.promise;
-    }
     if (path === "/posts/3") throw Error("网络中断");
-    return request(path);
+    const snapshot = await request(path);
+    if (path.startsWith("/posts?")) {
+      listRead.resolve();
+      await releaseList.promise;
+    }
+    return snapshot;
   };
   const refresh = home.onPullDownRefresh();
-  await reachedTags.promise;
+  await listRead.promise;
   home.detail(tapCard(3));
   const updated = { id: 3, average: 5, commentCount: 1 };
   navigations[0].events.engagementChanged(updated);
   await home.onShow();
-  releaseTags.resolve();
+  releaseList.resolve();
   await refresh;
-  assert.deepEqual({ ...home.data.items[2] }, updated);
+  assert.deepEqual({ ...home.data.items[2] }, { ...rows[2], ...updated });
   assert.equal(home.data.total, 30);
   assert.equal(home.data.error, "");
   rows[2].commentCount = 2;
@@ -173,7 +253,24 @@ test("回跳校验期间收到的互动结果优先于较早的成功响应", as
   navigations[0].events.engagementChanged(latest);
   pending.resolve({ id: 4, average: 0, commentCount: 0 });
   await checking;
-  assert.deepEqual({ ...home.data.items[3] }, latest);
+  assert.deepEqual({ ...home.data.items[3] }, { ...latest, tags: ["校园"] });
+});
+
+test("迟到的评分只改均分，返回读取仍能更新评论数及卡片正文", async () => {
+  const { home, api, rows, navigations } = homeFixture();
+  await home.onShow();
+  const pending = Promise.withResolvers();
+  api.request = () => pending.promise;
+  home.detail(tapCard(4));
+  const check = home.onShow();
+  const ratingSaved = { id: 4, average: 5 };
+  navigations[0].events.engagementChanged(ratingSaved);
+  pending.resolve({ ...rows[3], title: "更新后的标题", commentCount: 1 });
+  await check;
+  navigations[0].events.engagementChanged(ratingSaved);
+  assert.equal(home.data.items[3].average, 5);
+  assert.equal(home.data.items[3].commentCount, 1);
+  assert.equal(home.data.items[3].title, "更新后的标题");
 });
 
 test("同一动态再次打开后，旧详情的评分回包或下架事件会重新核对当前值", async () => {

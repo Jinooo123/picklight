@@ -1,17 +1,22 @@
 const app = () => getApp();
 function request(url, method = "GET", data) {
-  return new Promise((resolve, reject) =>
+  return new Promise((resolve, reject) => {
+    const token = wx.getStorageSync("moment-token") || "";
     wx.request({
       url: app().globalData.api + "/api" + url,
       method,
       data,
       header: {
-        Authorization: "Bearer " + (wx.getStorageSync("moment-token") || ""),
+        Authorization: "Bearer " + token,
       },
       success: (r) => {
         if (r.statusCode >= 200 && r.statusCode < 300) resolve(r.data.data);
         else {
-          if (r.statusCode === 401) {
+          // 凭据错误与会话过期独立；旧请求只能清掉自己携带的会话。
+          if (
+            r.statusCode === 401 && token && token === wx.getStorageSync("moment-token") &&
+            url !== "/auth/login" && url !== "/auth/register"
+          ) {
             wx.removeStorageSync("moment-token");
             wx.removeStorageSync("moment-user");
             app().globalData.user = null;
@@ -22,8 +27,8 @@ function request(url, method = "GET", data) {
         }
       },
       fail: () => reject(Error("连接失败，请检查服务地址与网络")),
-    }),
-  );
+    });
+  });
 }
 function report(e) {
   wx.showToast({

@@ -12,6 +12,7 @@ const failure = (statusCode, message) => ({ statusCode, data: { message } });
 // 执行小程序页面和请求适配器，测试显式控制各个 HTTP 响应的到达顺序。
 function openDetail(respond) {
   const events = [];
+  const storage = new Map([["moment-token", "test-token"]]);
   const wx = {
     async request(options) {
       const { pathname, search } = new URL(options.url);
@@ -19,7 +20,9 @@ function openDetail(respond) {
       if (response) options.success(response);
       else options.fail();
     },
-    getStorageSync: () => "test-token",
+    getStorageSync: key => storage.get(key),
+    setStorageSync: (key, value) => storage.set(key, value),
+    navigateTo() {},
     showModal: async () => ({ confirm: true }),
     showToast() {},
   };
@@ -31,7 +34,7 @@ function openDetail(respond) {
   });
   detail.setData = patch => Object.assign(detail.data, patch);
   detail.getOpenerEventChannel = () => ({ emit: (name, data) => events.push({ name, ...data }) });
-  return { detail, events };
+  return { detail, events, storage };
 }
 
 test("离开详情后，在途的旧摘要和旧 404 均不再回传给首页", async () => {
@@ -68,7 +71,7 @@ test("离开详情前提交的评分得到确认后仍回传写入结果", async
   detail.onUnload();
   written.resolve(ok({ ...post(0), average: 5, ratingCount: 1, myScore: 5 }));
   await rate;
-  assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 5, commentCount: 0 });
+  assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 5 });
 });
 
 test("评分写入立即更新页面和首页，旧详情读取无法覆盖评分，新的读取仍可刷新均分", async () => {
@@ -248,4 +251,54 @@ test("评论分页合并重复触底、忽略刷新前的响应，并在去重�
   assert.equal(waiting.length, 2);
   assert.deepEqual(Array.from(detail.data.comments, c => c.id), [7, 6, 5]);
   assert.equal(detail.data.page, 2);
+});
+
+test("从登录页返回重新核对可见性，成功或取消时都移除已下架详情", async () => {
+  for (const completed of [false, true]) {
+    let response = ok(post(0));
+    const { detail, storage, events } = openDetail((_method, url) =>
+      url === "/posts/7" ? response : ok(comments([], 0)));
+    storage.delete("moment-token");
+    await detail.onLoad({ id: "7" });
+    detail.onShow();
+    await detail.rate({ currentTarget: { dataset: { n: 3 } } });
+    if (completed) {
+      storage.set("moment-token", "new-token");
+      storage.set("moment-user", { id: 9, role: "USER" });
+    }
+    response = failure(404, "内容不存在或已下架");
+    await detail.onShow();
+    assert.equal(detail.data.userId, completed ? 9 : null);
+    assert.equal(detail.data.post, null);
+    assert.equal(detail.data.error, "内容不存在或已下架");
+    assert.equal(events.at(-1).name, "postUnavailable");
+  }
+});
+
+test("再次进入并确认新评分后，旧评分的失败响应不能撤回卡片", async () => {
+  const sent = Promise.withResolvers(), release = Promise.withResolvers();
+  let writes = 0;
+  const { detail: first, events } = openDetail((method, url) => {
+    if (method === "PUT") {
+      if (++writes === 1) {
+        sent.resolve();
+        return release.promise;
+      }
+      return ok({ ...post(1), average: 5, myScore: 5, ratingCount: 1 });
+    }
+    return url === "/posts/7" ? ok(post(1)) : ok(comments([90], 1));
+  });
+  // 微信会为同一路由创建新的 Page 实例，两次访问共用已加载的页面模块。
+  const second = { ...first, data: { ...first.data } };
+  second.setData = patch => Object.assign(second.data, patch);
+  await first.onLoad({ id: "7" });
+  const older = first.rate({ currentTarget: { dataset: { n: 1 } } });
+  await sent.promise;
+  first.onUnload();
+  await second.onLoad({ id: "7" });
+  await second.rate({ currentTarget: { dataset: { n: 5 } } });
+  release.resolve(failure(404, "内容不存在或已下架"));
+  await older;
+  assert.equal(events.some(event => event.name === "postUnavailable"), false);
+  assert.deepEqual(events.at(-1), { name: "engagementChanged", id: 7, average: 5 });
 });

@@ -19,9 +19,9 @@
 | POST | /posts | 已登录；title(1-60字)、body(最多2000字)、tags(最多5个、每个1-16字)、topicId可空、mediaIds数组；正文与媒体至少一项 |
 | PUT | /posts/:id | 作者；与发布相同完整字段，媒体重新绑定 |
 | DELETE | /posts/:id | 作者；逻辑删除 |
-| PUT | /posts/:id/rating | 已登录且非作者；score为1-5整数；返回更新后详情含平均分 |
+| PUT | /posts/:id/rating | 已登录且非作者。传 1–5 的整数 `score`，可选 `sequence` 表示确认顺序。返回当前详情及评分。 |
 | GET | /posts/:id/comments | 公开可见内容；分页 |
-| POST | /posts/:id/comments | 已登录；body为1-500字 |
+| POST | /posts/:id/comments | 已登录。传 `body` 和可选的重试标识 `requestId`。正文去首尾空白，经 NFKC 规范化后为 1–500 个 Unicode 码点。 |
 | DELETE | /comments/:id | 评论作者或管理员 |
 | GET | /admin/users | 管理员；q按账号昵称检索，page/pageSize |
 | PATCH | /admin/users/:id | 管理员；status为ACTIVE/DISABLED/DELETED |
@@ -31,6 +31,12 @@
 | GET | /admin/audit | 管理员；最近100条管理操作 |
 
 分页返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
+
+发现页可用 `GET /posts?id=123&tag=摄影` 核对一张卡片是否仍满足当前筛选。正整数 `id` 与其他条件取交集，未命中返回空列表。
+
+对同一会话、同一动态，客户端每次确认评分时使用递增的正安全整数 `sequence`。服务端保留序号最大的评分，旧序号或重发均返回当前结果。省略序号的客户端沿用原有更新方式。
+
+同一用户对同一动态重试发送同一条评论时，沿用原 `requestId`。该标识允许 1–100 个英文字母、数字、下划线或短横线。重试返回成功且只保存一条。用同一标识提交不同正文返回 409，主动再发一条评论应生成新标识。
 
 动态检索中，每个 `tag` 对应一个精确标签名。多个标签取交集，重复标签算一次，空标签忽略。关键词、标签和起止日期同时生效。服务端筛选后计算 `total` 并分页。例如，`GET /api/posts?tag=校园&tag=光影&from=2026-12-01&to=2026-12-03` 返回北京时间 12 月 1 日至 3 日同时带这两个标签的动态。客户端分别对每个标签值进行 URL 编码。
 

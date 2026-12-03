@@ -94,6 +94,7 @@ const mediaIndex = ref(0),
   draftSaved = ref(""),
   fileInput = ref(null),
   sort = ref("latest");
+let commentAttempt;
 const categoryTags = computed(() =>
   [
     ...new Set([
@@ -396,6 +397,7 @@ async function detail(p) {
     score.value = selected.value.myScore || 0;
     mediaIndex.value = 0;
     ownerMenu.value = false;
+    commentAttempt = null;
     comment.value = "";
     open("detail");
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -415,15 +417,22 @@ async function rate(n) {
 }
 async function sendComment() {
   await action(async () => {
-    await api("/posts/" + selected.value.id + "/comments", {
+    const body = comment.value.trim();
+    if (!body || Array.from(body.normalize("NFKC")).length > 500) throw Error("请填写 1-500 字内容");
+    const route = "/posts/" + selected.value.id + "/comments";
+    if (!commentAttempt) commentAttempt = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    const requestId = commentAttempt;
+    await api(route, {
       method: "POST",
-      body: { body: comment.value },
+      body: { body, requestId },
     });
-    comment.value = "";
-    comments.value = (
-      await api("/posts/" + selected.value.id + "/comments?pageSize=50")
-    ).items;
-    selected.value.commentCount++;
+    if (commentAttempt === requestId) {
+      commentAttempt = null;
+      comment.value = "";
+    }
+    const result = await api(route + "?pageSize=50");
+    comments.value = result.items;
+    selected.value.commentCount = result.total;
     await load(false);
   });
 }
@@ -1227,7 +1236,7 @@ onMounted(async () => {
             >
               <input
                 v-model="comment"
-                maxlength="500"
+                @input="commentAttempt = null"
                 required
                 aria-label="评论内容"
                 placeholder="写下你的评论…"

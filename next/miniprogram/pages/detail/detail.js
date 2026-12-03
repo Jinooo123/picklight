@@ -1,4 +1,11 @@
 const a = require("../../api");
+const pendingRatings = new Map();
+function nextRatingSequence() {
+  const previous = wx.getStorageSync("moment-rating-sequence");
+  const sequence = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 1);
+  wx.setStorageSync("moment-rating-sequence", sequence);
+  return sequence;
+}
 Page({
   data: {
     post: null,
@@ -17,12 +24,24 @@ Page({
     return this.load();
   },
   onUnload() {
+    this.unloaded = true;
     // 返回首页会重新读取当前卡片，离开前发出的读取结果已经过期。
     this.readVersion = (this.readVersion || 0) + 1;
   },
   onShow() {
     const u = wx.getStorageSync("moment-user");
     this.setData({ userId: u ? u.id : null, role: u ? u.role : "" });
+    if (this.refreshAfterLogin) {
+      this.refreshAfterLogin = false;
+      this.hasMoreComments = false;
+      this.setData({ post: null, score: 0, comments: [], total: 0, page: 1 });
+      return this.load();
+    }
+  },
+  canInteract() {
+    if (a.login()) return !this.data.busy;
+    this.refreshAfterLogin = true;
+    return false;
   },
   notifyHome(name, details) {
     this.getOpenerEventChannel?.()?.emit?.(name, details);
@@ -90,11 +109,16 @@ Page({
     }
   },
   input(e) {
+    if (e.detail.value === this.data.body) return;
     this.draftRevision = (this.draftRevision || 0) + 1;
+    this.commentRequestId = null;
     this.setData({ body: e.detail.value });
   },
   async rate(e) {
-    if (!a.login() || this.data.busy) return;
+    if (!this.canInteract()) return;
+    const token = wx.getStorageSync("moment-token");
+    const key = token + "/" + this.id;
+    let sequence;
     this.setData({ busy: true });
     try {
       const n = Number(e.currentTarget.dataset.n);
@@ -104,30 +128,41 @@ Page({
         confirmText: "提交评分",
         cancelText: "取消",
       });
-      if (!answer.confirm) return;
-      const { average, ratingCount, myScore } = await a.request("/posts/" + this.id + "/rating", "PUT", { score: n });
-      if (!this.data.post) return;
+      if (!answer.confirm || this.unloaded || wx.getStorageSync("moment-token") !== token) return;
+      sequence = nextRatingSequence();
+      pendingRatings.set(key, sequence);
+      const { average, ratingCount, myScore } = await a.request("/posts/" + this.id + "/rating", "PUT", { score: n, sequence });
+      if (pendingRatings.get(key) !== sequence || !this.data.post) return;
       this.savedRating = { average, ratingCount, myScore };
-      this.showPost({ ...this.data.post, ...this.savedRating });
-      wx.showToast({ title: "评分已保存" });
+      this.setData({ post: { ...this.data.post, ...this.savedRating }, score: myScore });
+      this.notifyHome("engagementChanged", { id: this.data.post.id, average });
+      if (!this.unloaded) wx.showToast({ title: "评分已保存" });
     } catch (e) {
-      if (!this.handleUnavailable(e)) a.report(e);
+      if (sequence !== undefined && pendingRatings.get(key) !== sequence) return;
+      if (!this.handleUnavailable(e) && !this.unloaded) a.report(e);
     } finally {
+      if (pendingRatings.get(key) === sequence) pendingRatings.delete(key);
       this.setData({ busy: false });
     }
   },
   async send() {
-    if (!a.login() || this.data.busy) return;
+    if (!this.canInteract()) return;
     const draftRevision = this.draftRevision;
     const body = this.data.body.trim();
-    if (!body || body.length > 500) {
+    if (!body || Array.from(body.normalize("NFKC")).length > 500) {
       a.report(new Error("请填写 1-500 字内容"));
       return;
     }
     this.setData({ busy: true });
     try {
-      await a.request("/posts/" + this.id + "/comments", "POST", { body });
-      if (this.draftRevision === draftRevision) this.setData({ body: "" });
+      // 未收到成功响应时，保留草稿与标识供下次重试。
+      if (!this.commentRequestId)
+        this.commentRequestId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+      await a.request("/posts/" + this.id + "/comments", "POST", { body, requestId: this.commentRequestId });
+      if (this.draftRevision === draftRevision) {
+        this.commentRequestId = null;
+        this.setData({ body: "" });
+      }
       await this.load();
     } catch (e) {
       if (!this.handleUnavailable(e)) a.report(e);

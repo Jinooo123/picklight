@@ -4,6 +4,7 @@ import multer from "multer";
 import { DatabaseSync } from "node:sqlite";
 import {
   randomBytes,
+  randomUUID,
   scryptSync,
   timingSafeEqual,
   createHash,
@@ -48,10 +49,12 @@ export function createApp({
     readFileSync(path.join(root, "server/blocked-words.txt"), "utf8")
       .split(/\r?\n/)
       .filter((x) => x && !x.startsWith("#"));
-  function text(value, max = 2000) {
-    if (typeof value !== "string" || !value.trim() || value.trim().length > max)
+  function text(value, max = 2000, { countCodePoints = false } = {}) {
+    const raw = typeof value === "string" ? value.trim() : "";
+    const v = raw.normalize("NFKC");
+    const length = countCodePoints ? Array.from(v).length : raw.length;
+    if (!length || length > max)
       fail(400, `请填写 1-${max} 字内容`);
-    const v = value.trim().normalize("NFKC");
     if (words().some((w) => v.toLowerCase().includes(w.toLowerCase())))
       fail(400, "内容含有不适宜词语，请调整后重试");
     return v;
@@ -91,13 +94,23 @@ export function createApp({
     next();
   }
   function event(u, action) {
-    if (u.role === "USER")
+    if (u.role !== "USER") return;
+    try {
       run(
         "INSERT INTO events(user_id,action,created_at) VALUES(?,?,?)",
         u.id,
         action,
         now(),
       );
+    } catch (error) {
+      // 统计在主业务提交后执行，此处只记录排障信息。
+      console.error("统计事件写入失败", {
+        eventId: randomUUID(),
+        action,
+        code: error.code,
+        sqliteCode: error.errcode,
+      });
+    }
   }
   function session(u) {
     const token = randomBytes(32).toString("hex");
@@ -174,6 +187,13 @@ export function createApp({
     if (mine) {
       where.push("p.user_id=?");
       params.push(req.user.id);
+    }
+    if (req.query.id !== undefined) {
+      const id = Number(req.query.id);
+      if (typeof req.query.id !== "string" || !Number.isSafeInteger(id) || id < 1)
+        fail(400, "动态 ID 无效");
+      where.push("p.id=?");
+      params.push(id);
     }
     if (req.query.q) {
       where.push(
@@ -464,19 +484,45 @@ export function createApp({
     run("UPDATE posts SET status='DELETED' WHERE id=?", p.id);
     ok(res, null);
   });
+  // 序号或重试标识与对应的业务记录一起提交。
+  function interactionTransaction(write) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const changed = write();
+      db.exec("COMMIT");
+      return changed;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   app.put("/api/posts/:id/rating", auth, (req, res) => {
     const p = visible(req.params.id);
     if (p.user_id === req.user.id) fail(403, "不能给自己的内容评分");
     const s = req.body.score;
     if (!Number.isInteger(s) || s < 1 || s > 5)
       fail(400, "分数须为 1-5 的整数");
-    run(
-      "INSERT INTO ratings(post_id,user_id,score) VALUES(?,?,?) ON CONFLICT(post_id,user_id) DO UPDATE SET score=excluded.score",
-      p.id,
-      req.user.id,
-      s,
-    );
-    event(req.user, "RATING_UPSERT");
+    const { sequence } = req.body;
+    if (sequence !== undefined && (!Number.isSafeInteger(sequence) || sequence < 1))
+      fail(400, "评分序号必须为正整数");
+    const changed = interactionTransaction(() => {
+      if (sequence !== undefined) {
+        const token = req.headers.authorization.replace(/^Bearer /, "");
+        const result = run(
+          `INSERT INTO rating_sequences(session_token,post_id,sequence) VALUES(?,?,?)
+           ON CONFLICT(session_token,post_id) DO UPDATE SET sequence=excluded.sequence
+           WHERE rating_sequences.sequence < excluded.sequence`,
+          digest(token), p.id, sequence,
+        );
+        if (!result.changes) return false;
+      }
+      run(
+        "INSERT INTO ratings(post_id,user_id,score) VALUES(?,?,?) ON CONFLICT(post_id,user_id) DO UPDATE SET score=excluded.score",
+        p.id, req.user.id, s,
+      );
+      return true;
+    });
+    if (changed) event(req.user, "RATING_UPSERT");
     ok(res, mapped(p, req.user.id));
   });
   app.get("/api/posts/:id/comments", (req, res) => {
@@ -499,15 +545,35 @@ export function createApp({
   });
   app.post("/api/posts/:id/comments", auth, (req, res) => {
     const p = visible(req.params.id);
-    const body = text(req.body.body, 500);
-    run(
-      "INSERT INTO comments(post_id,user_id,body,created_at) VALUES(?,?,?,?)",
-      p.id,
-      req.user.id,
-      body,
-      now(),
-    );
-    event(req.user, "COMMENT_CREATE");
+    const body = text(req.body.body, 500, { countCodePoints: true });
+    const { requestId } = req.body;
+    if (requestId !== undefined &&
+        (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(requestId)))
+      fail(400, "评论请求标识无效");
+    const created = interactionTransaction(() => {
+      if (requestId !== undefined) {
+        const existing = one(
+          `SELECT c.body FROM comment_requests r JOIN comments c ON c.id=r.comment_id
+           WHERE r.user_id=? AND r.post_id=? AND r.request_id=?`,
+          req.user.id, p.id, requestId,
+        );
+        if (existing) {
+          if (existing.body !== body) fail(409, "同一请求标识不能提交不同的评论");
+          return false;
+        }
+      }
+      const comment = run(
+        "INSERT INTO comments(post_id,user_id,body,created_at) VALUES(?,?,?,?)",
+        p.id, req.user.id, body, now(),
+      );
+      if (requestId !== undefined)
+        run(
+          "INSERT INTO comment_requests(user_id,post_id,request_id,comment_id) VALUES(?,?,?,?)",
+          req.user.id, p.id, requestId, comment.lastInsertRowid,
+        );
+      return true;
+    });
+    if (created) event(req.user, "COMMENT_CREATE");
     ok(res, null);
   });
   app.delete("/api/comments/:id", auth, (req, res) => {
