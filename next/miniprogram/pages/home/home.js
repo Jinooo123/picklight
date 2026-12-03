@@ -57,10 +57,10 @@ Page({
     this.setData({ ...changes, items: [], total: 0, page: 1 });
     return this.load();
   },
-  async load(more = false) {
-    if (typeof more !== "boolean") more = false;
+  async load(page = 1) {
     const requestId = (this.requestId || 0) + 1;
     this.requestId = requestId;
+    this.failedPage = null;
     const { from, to } = this.data;
     if (from && to && from > to) {
       this.setData({
@@ -72,26 +72,28 @@ Page({
     }
     this.setData({ invalidDateRange: false, loading: true, error: "" });
     try {
-      const p = more ? this.data.page + 1 : 1;
       const query = [
-        `page=${p}`, `pageSize=${PAGE_SIZE}`, `q=${encodeURIComponent(this.data.appliedQuery)}`,
+        `page=${page}`, `pageSize=${PAGE_SIZE}`, `q=${encodeURIComponent(this.data.appliedQuery)}`,
         `from=${from}`, `to=${to}`,
         ...this.data.selectedTags.map(t => `tag=${encodeURIComponent(t)}`),
       ];
       const b = await a.request("/posts?" + query.join("&"));
       if (requestId !== this.requestId) return;
-      const tags = more ? this.data.tags : markSelected(await a.request("/tags"), this.data.selectedTags);
+      const tags = page > 1 ? this.data.tags : markSelected(await a.request("/tags"), this.data.selectedTags);
       if (requestId !== this.requestId) return;
-      const previous = more ? this.data.items : [];
+      const previous = page > 1 ? this.data.items : [];
       const seen = new Set(previous.map((item) => item.id));
       this.setData({
         items: previous.concat(b.items.filter((item) => !seen.has(item.id)).map(a.post)),
         total: b.total,
-        page: p,
+        page,
         tags,
       });
     } catch (e) {
-      if (requestId === this.requestId) this.setData({ error: e.message });
+      if (requestId === this.requestId) {
+        this.failedPage = page;
+        this.setData({ error: e.message });
+      }
     } finally {
       if (requestId === this.requestId) {
         this.setData({ loading: false });
@@ -102,15 +104,30 @@ Page({
   onPullDownRefresh() {
     return this.load();
   },
+  retry() {
+    if (this.failedPage) return this.load(this.failedPage);
+  },
   onReachBottom() {
-    if (!this.data.loading && this.data.page * PAGE_SIZE < this.data.total)
-      return this.load(true);
+    if (this.data.loading || this.data.error) return;
+    if (this.data.page * PAGE_SIZE < this.data.total)
+      return this.load(this.data.page + 1);
+  },
+  removeUnavailable(id) {
+    const items = this.data.items.filter(item => String(item.id) !== String(id));
+    if (items.length === this.data.items.length) return;
+    const total = this.data.total - 1;
+    const lastPage = Math.max(1, Math.min(this.data.page, Math.ceil(total / PAGE_SIZE)));
+    this.setData({ items, total, page: lastPage });
+    // 下架会让后续记录向前移动；重读已加载的最后一页，补上越过分页边界的记录。
+    return this.load(lastPage);
   },
   detail(e) {
+    if (this.returningFromDetail) return;
     this.returningFromDetail = true;
     wx.navigateTo({
       url: "/pages/detail/detail?id=" + e.currentTarget.dataset.id,
       events: {
+        postUnavailable: ({ id }) => this.removeUnavailable(id),
         engagementChanged: ({ id, average, commentCount }) => {
           const index = this.data.items.findIndex(item => item.id === id);
           if (index < 0) return;

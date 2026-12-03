@@ -16,7 +16,9 @@ function request(url, method = "GET", data) {
             wx.removeStorageSync("moment-user");
             app().globalData.user = null;
           }
-          reject(Error(r.data.message || "请求失败"));
+          const error = new Error(r.data?.message || "请求失败");
+          error.statusCode = r.statusCode;
+          reject(error);
         }
       },
       fail: () => reject(Error("连接失败，请检查服务地址与网络")),

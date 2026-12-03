@@ -300,11 +300,28 @@ test("日期边界拒绝与媒体独立发布", async (t) => {
   );
 });
 
+function nativePage(name, api, wx, app) {
+  let page;
+  const file = new URL(`../miniprogram/pages/${name}/${name}.js`, import.meta.url);
+  vm.runInNewContext(readFileSync(file, "utf8"), {
+    require: () => api, getApp: () => app, wx, Page: definition => { page = definition; },
+  });
+  page.setData = patch => {
+    for (const [key, value] of Object.entries(patch)) {
+      const card = /^items\[(\d+)\]\.(\w+)$/.exec(key);
+      if (card) page.data.items[Number(card[1])][card[2]] = value;
+      else page.data[key] = value;
+    }
+  };
+  return page;
+}
+
 function nativeHome(base, u) {
   const store = { "moment-token": u.token, "moment-user": u.user };
   const listRequests = [];
   const wx = {
     getStorageSync: (k) => store[k],
+    setStorageSync: (k, v) => { store[k] = v; },
     removeStorageSync: (k) => delete store[k],
     stopPullDownRefresh() {},
     request(o) {
@@ -326,18 +343,8 @@ function nativeHome(base, u) {
     readFileSync(new URL("../miniprogram/api.js", import.meta.url), "utf8"),
     { module, getApp: () => app, wx },
   );
-  let page;
-  vm.runInNewContext(
-    readFileSync(
-      new URL("../miniprogram/pages/home/home.js", import.meta.url),
-      "utf8",
-    ),
-    { require: () => module.exports, Page: (p) => (page = p), wx },
-  );
-  page.setData = function (v) {
-    Object.assign(this.data, v);
-  };
-  return { page, api: module.exports, listRequests, wx };
+  const api = module.exports;
+  return { page: nativePage("home", api, wx, app), api, app, listRequests, wx };
 }
 
 test("原生小程序页面与适配器连接真实 API（不代替微信渲染验收）", async (t) => {
@@ -450,18 +457,13 @@ test("从第二页进入详情并评论，返回时保留原结果，手动刷�
   home.detail({ currentTarget: { dataset: { id: last.id } } });
   assert.equal(navigation.url, "/pages/detail/detail?id=" + last.id);
 
-  let detail;
-  vm.runInNewContext(readFileSync(new URL("../miniprogram/pages/detail/detail.js", import.meta.url), "utf8"), {
-    require: () => api, Page: definition => { detail = definition; }, wx,
-  });
+  const detail = nativePage("detail", api, wx);
   detail.id = last.id;
-  detail.setData = patch => Object.assign(detail.data, patch);
   detail.getOpenerEventChannel = () => ({ emit: (name, data) => navigation.events[name](data) });
   detail.input({ detail: { value: "今日份校园记录" } });
   await detail.send();
   assert.equal(detail.data.total, 1);
-  // setData 替身记录微信接收到的字段路径，可检查是否精确更新末页卡片。
-  assert.equal(home.data["items[10].commentCount"], 1);
+  assert.equal(home.data.items[10].commentCount, 1);
   await home.onShow();
   assert.equal(listRequests.length, before);
   assert.equal(home.data.page, 2);
@@ -470,6 +472,110 @@ test("从第二页进入详情并评论，返回时保留原结果，手动刷�
   await home.onPullDownRefresh();
   assert.equal(home.data.page, 1);
   assert.equal(home.data.items.length, 10);
+});
+
+test("游客登录回到第二页的详情，评分取消零写入，非法评论在发送前拦截", async (t) => {
+  const { base, signup, req } = await fixture(t);
+  const author = await signup("author");
+  const reader = await signup("reader");
+  for (let i = 0; i < 12; i++) {
+    await req("/posts", "POST", { ...post, title: "校园 " + i }, author.token);
+  }
+  const { page: home, api, app, wx, listRequests } = nativeHome(base, {});
+  const detail = nativePage("detail", api, wx, app);
+  const auth = nativePage("auth", api, wx, app);
+  const routes = ["home"];
+  let detailEvents;
+  wx.navigateTo = ({ url, events }) => {
+    routes.push(url);
+    if (events) detailEvents = events;
+  };
+  wx.navigateBack = () => { routes.pop(); };
+  detail.getOpenerEventChannel = () => ({ emit: (name, data) => detailEvents[name](data) });
+  const calls = [];
+  const notices = [];
+  wx.showToast = ({ title }) => notices.push(title);
+  const request = wx.request;
+  wx.request = options => {
+    calls.push(options.method + " " + new URL(options.url).pathname);
+    request(options);
+  };
+  await home.tag({ currentTarget: { dataset: { tag: "校园" } } });
+  await home.onReachBottom();
+  const card = home.data.items[11];
+  home.detail({ currentTarget: { dataset: { id: card.id } } });
+  const detailRoute = "/pages/detail/detail?id=" + card.id;
+  assert.equal(routes.at(-1), detailRoute);
+  await detail.onLoad({ id: String(card.id) });
+  await detail.onShow();
+  const star = n => detail.rate({ currentTarget: { dataset: { n } } });
+  await star(3);
+  assert.equal(routes.at(-1), "/pages/auth/auth");
+  wx.navigateBack();
+  await detail.onShow();
+  assert.equal(routes.at(-1), detailRoute);
+  await detail.send();
+  assert.equal(routes.at(-1), "/pages/auth/auth");
+  assert.equal(calls.filter(call => /^(PUT|POST) /.test(call)).length, 0);
+  auth.setData({ username: "reader", password: "TestPass123" });
+  await auth.submit();
+  await detail.onShow();
+  assert.equal(routes.at(-1), detailRoute);
+  assert.equal(detail.data.userId, reader.user.id);
+
+  let modalCount = 0;
+  let confirm;
+  wx.showModal = () => {
+    modalCount++;
+    return new Promise(resolve => { confirm = value => resolve({ confirm: value }); });
+  };
+  const writes = (method, endpoint) => calls.filter(call => call === method + " /api/posts/" + card.id + endpoint).length;
+  const canceled = star(3);
+  await star(4);
+  confirm(false);
+  await canceled;
+  assert.equal(writes("PUT", "/rating"), 0);
+  for (const score of [1, 5]) {
+    const pending = star(score);
+    await star(score);
+    confirm(true);
+    await pending;
+    assert.equal(detail.data.post.average, score);
+    assert.equal(detail.data.post.ratingCount, 1);
+    assert.equal(card.average, score);
+  }
+  assert.equal(modalCount, 3);
+  assert.equal(writes("PUT", "/rating"), 2);
+
+  for (const body of ["", "  ", "字".repeat(501)]) {
+    detail.input({ detail: { value: body } });
+    await detail.send();
+    assert.equal(notices.at(-1), "请填写 1-500 字内容");
+    assert.equal(detail.data.body, body);
+  }
+  assert.equal(writes("POST", "/comments"), 0);
+  for (const body of ["好", "界".repeat(500)]) {
+    detail.input({ detail: { value: body } });
+    await detail.send();
+    assert.equal(detail.data.comments[0].body, body);
+  }
+  assert.equal(writes("POST", "/comments"), 2);
+  assert.equal(card.commentCount, 2);
+  const countBeforeBack = listRequests.length;
+  wx.navigateBack();
+  await home.onShow();
+  assert.equal(routes.at(-1), "home");
+  assert.deepEqual([home.data.page, home.data.items.length], [2, 12]);
+  assert.equal(listRequests.length, countBeforeBack);
+
+  home.detail({ currentTarget: { dataset: { id: card.id } } });
+  await req("/posts/" + card.id, "DELETE", undefined, author.token);
+  await detail.load();
+  assert.equal(detail.data.post, null);
+  wx.navigateBack();
+  await home.onShow();
+  assert.equal(home.data.items.some(item => item.id === card.id), false);
+  assert.equal(home.data.total, 11);
 });
 
 test("原生发现页多标签和日期取交集，筛选后分页、移除单项和空结果重置", async (t) => {
