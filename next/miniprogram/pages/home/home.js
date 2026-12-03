@@ -21,6 +21,10 @@ Page({
     error: "",
   },
   onShow() {
+    if (this.returningFromDetail) {
+      this.returningFromDetail = false;
+      return;
+    }
     return this.load();
   },
   input(e) {
@@ -103,8 +107,23 @@ Page({
       return this.load(true);
   },
   detail(e) {
+    this.returningFromDetail = true;
     wx.navigateTo({
       url: "/pages/detail/detail?id=" + e.currentTarget.dataset.id,
+      events: {
+        engagementChanged: ({ id, average, commentCount }) => {
+          const index = this.data.items.findIndex(item => item.id === id);
+          if (index < 0) return;
+          this.setData({
+            [`items[${index}].average`]: average,
+            [`items[${index}].commentCount`]: commentCount,
+          });
+        },
+      },
+      fail: (error) => {
+        this.returningFromDetail = false;
+        a.report(error);
+      },
     });
   },
   publish() {

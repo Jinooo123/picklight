@@ -337,7 +337,7 @@ function nativeHome(base, u) {
   page.setData = function (v) {
     Object.assign(this.data, v);
   };
-  return { page, api: module.exports, listRequests };
+  return { page, api: module.exports, listRequests, wx };
 }
 
 test("原生小程序页面与适配器连接真实 API（不代替微信渲染验收）", async (t) => {
@@ -432,6 +432,44 @@ test("首页日期按北京时间含首尾，倒置时阻止查询，修正或�
   await page.clear();
   assert.equal(page.data.page, 1);
   assert.deepEqual(titles(), ["区间后", "结束日最后一刻", "起始日零点", "区间前"]);
+});
+
+test("从第二页进入详情并评论，返回时保留原结果，手动刷新仍回第一页", async (t) => {
+  const { base, signup } = await fixture(t);
+  const { page: home, api, wx, listRequests } = nativeHome(base, await signup("reader"));
+  for (let i = 0; i < 11; i++) {
+    await api.request("/posts", "POST", { ...post, title: "校园 " + i });
+  }
+  await home.tag({ currentTarget: { dataset: { tag: "校园" } } });
+  await home.onReachBottom();
+  const last = home.data.items[10];
+  const before = listRequests.length;
+  let navigation;
+  wx.navigateTo = options => { navigation = options; };
+  wx.showToast = () => {};
+  home.detail({ currentTarget: { dataset: { id: last.id } } });
+  assert.equal(navigation.url, "/pages/detail/detail?id=" + last.id);
+
+  let detail;
+  vm.runInNewContext(readFileSync(new URL("../miniprogram/pages/detail/detail.js", import.meta.url), "utf8"), {
+    require: () => api, Page: definition => { detail = definition; }, wx,
+  });
+  detail.id = last.id;
+  detail.setData = patch => Object.assign(detail.data, patch);
+  detail.getOpenerEventChannel = () => ({ emit: (name, data) => navigation.events[name](data) });
+  detail.input({ detail: { value: "今日份校园记录" } });
+  await detail.send();
+  assert.equal(detail.data.total, 1);
+  // setData 替身记录微信接收到的字段路径，可检查是否精确更新末页卡片。
+  assert.equal(home.data["items[10].commentCount"], 1);
+  await home.onShow();
+  assert.equal(listRequests.length, before);
+  assert.equal(home.data.page, 2);
+  assert.equal(home.data.items[10].id, last.id);
+  assert.deepEqual(Array.from(home.data.selectedTags), ["校园"]);
+  await home.onPullDownRefresh();
+  assert.equal(home.data.page, 1);
+  assert.equal(home.data.items.length, 10);
 });
 
 test("原生发现页多标签和日期取交集，筛选后分页、移除单项和空结果重置", async (t) => {
