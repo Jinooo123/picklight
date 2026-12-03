@@ -386,6 +386,8 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
   );
   assert.equal(config.pages.length, 5);
   for (const route of config.pages) {
+    const pageConfig = new URL("../miniprogram/" + route + ".json", import.meta.url);
+    assert.doesNotThrow(() => JSON.parse(readFileSync(pageConfig, "utf8")), route);
     const js = readFileSync(
       new URL("../miniprogram/" + route + ".js", import.meta.url),
       "utf8",
