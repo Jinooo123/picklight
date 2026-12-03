@@ -8,6 +8,7 @@ Page({
     tag: "",
     from: "",
     to: "",
+    invalidDateRange: false,
     page: 1,
     total: 0,
     loading: false,
@@ -21,7 +22,7 @@ Page({
   },
   date(e) {
     this.setData({ [e.currentTarget.dataset.key]: e.detail.value });
-    this.load();
+    return this.load();
   },
   tag(e) {
     this.setData({ tag: e.currentTarget.dataset.tag || "" });
@@ -31,7 +32,16 @@ Page({
     if (typeof more !== "boolean") more = false;
     const requestId = (this.requestId || 0) + 1;
     this.requestId = requestId;
-    this.setData({ loading: true, error: "" });
+    const { from, to } = this.data;
+    if (from && to && from > to) {
+      this.setData({
+        invalidDateRange: true, loading: false, error: "",
+        items: [], total: 0, page: 1,
+      });
+      wx.stopPullDownRefresh();
+      return;
+    }
+    this.setData({ invalidDateRange: false, loading: true, error: "" });
     try {
       const p = more ? this.data.page + 1 : 1;
       const b = await a.request(
@@ -43,10 +53,11 @@ Page({
           "&tag=" +
           encodeURIComponent(this.data.tag) +
           "&from=" +
-          this.data.from +
+          from +
           "&to=" +
-          this.data.to,
+          to,
       );
+      if (requestId !== this.requestId) return;
       const tags = more ? this.data.tags : await a.request("/tags");
       if (requestId !== this.requestId) return;
       const previous = more ? this.data.items : [];
@@ -83,6 +94,6 @@ Page({
   },
   clear() {
     this.setData({ tag: "", from: "", to: "", q: "" });
-    this.load();
+    return this.load();
   },
 });

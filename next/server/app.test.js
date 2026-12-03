@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import vm from "node:vm";
 import os from "node:os";
 import path from "node:path";
 import { createApp } from "./app.js";
@@ -299,11 +300,7 @@ test("日期边界拒绝与媒体独立发布", async (t) => {
   );
 });
 
-test("原生小程序页面与适配器连接真实 API（不代替微信渲染验收）", async (t) => {
-  const { base, signup } = await fixture(t);
-  const u = await signup("native");
-  const { readFileSync } = await import("node:fs");
-  const vm = await import("node:vm");
+function nativeHome(base, u) {
   const store = { "moment-token": u.token, "moment-user": u.user };
   const listRequests = [];
   const wx = {
@@ -340,12 +337,17 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
   page.setData = function (v) {
     Object.assign(this.data, v);
   };
+  return { page, api: module.exports, listRequests };
+}
+
+test("原生小程序页面与适配器连接真实 API（不代替微信渲染验收）", async (t) => {
+  const { base, signup } = await fixture(t);
+  const { page, api, listRequests } = nativeHome(base, await signup("native"));
   await page.onLoad?.();
   await page.onShow();
   assert.equal(listRequests.length, 1);
   assert.equal(page.data.error, "");
   assert.equal(page.data.total, 0);
-  const api = module.exports;
   const p = await api.request("/posts", "POST", { ...post, tags: ["原生端"] });
   assert.equal(p.title, post.title);
   await page.onShow();
@@ -388,6 +390,48 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
     );
     assert.ok(wxml.includes("<view"));
   }
+});
+
+test("首页日期按北京时间含首尾，倒置时阻止查询，修正或重置后恢复", async (t) => {
+  const { base, signup, db } = await fixture(t);
+  const { page, api, listRequests } = nativeHome(base, await signup("native"));
+  const changeDate = (key, value) => page.date({ currentTarget: { dataset: { key } }, detail: { value } });
+  const titles = () => Array.from(page.data.items, item => item.title);
+  const setTime = db.prepare("UPDATE posts SET created_at=? WHERE id=?");
+  for (const [title, utc] of [
+    ["区间前", "2026-12-01T15:59:59.999Z"],
+    ["起始日零点", "2026-12-01T16:00:00.000Z"],
+    ["结束日最后一刻", "2026-12-03T15:59:59.999Z"],
+    ["区间后", "2026-12-03T16:00:00.000Z"],
+  ]) {
+    const created = await api.request("/posts", "POST", { ...post, title });
+    setTime.run(utc, created.id);
+  }
+
+  await changeDate("to", "2026-12-03");
+  assert.deepEqual(titles(), ["结束日最后一刻", "起始日零点", "区间前"]);
+  await changeDate("from", "2026-12-02");
+  assert.deepEqual(titles(), ["结束日最后一刻", "起始日零点"]);
+  assert.deepEqual(Array.from(page.data.items, item => item.date), ["2026-12-03", "2026-12-02"]);
+
+  const pendingList = page.onPullDownRefresh();
+  const count = listRequests.length;
+  await changeDate("from", "2026-12-04");
+  assert.equal(page.data.invalidDateRange, true);
+  await page.onPullDownRefresh();
+  await page.onShow();
+  await page.onReachBottom();
+  await pendingList;
+  assert.equal(listRequests.length, count);
+  assert.deepEqual(titles(), []);
+  assert.equal(page.data.loading, false);
+
+  await changeDate("from", "2026-12-03");
+  assert.equal(page.data.invalidDateRange, false);
+  assert.deepEqual(titles(), ["结束日最后一刻"]);
+  await page.clear();
+  assert.equal(page.data.page, 1);
+  assert.deepEqual(titles(), ["区间后", "结束日最后一刻", "起始日零点", "区间前"]);
 });
 
 test("排序使用服务端全量评分与评论，详情恢复当前用户评分", async (t) => {

@@ -47,7 +47,13 @@ function media(m) {
   };
 }
 function post(p) {
-  return { ...p, date: p.created_at.slice(0, 10), media: p.media.map(media) };
+  // 与 /posts 的日期筛选一致，使用北京时间自然日。
+  const beijingTime = Date.parse(p.created_at) + 8 * 60 * 60 * 1000;
+  return {
+    ...p,
+    date: new Date(beijingTime).toISOString().slice(0, 10),
+    media: p.media.map(media),
+  };
 }
 function upload(file) {
   return new Promise((resolve, reject) =>
