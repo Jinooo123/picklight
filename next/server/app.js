@@ -1,3 +1,4 @@
+import { installDemoPhotos } from "./demo-photos.js";
 import express from "express";
 import multer from "multer";
 import { DatabaseSync } from "node:sqlite";
@@ -175,8 +176,10 @@ export function createApp({
       params.push(req.user.id);
     }
     if (req.query.q) {
-      where.push("(p.title LIKE ? OR p.body LIKE ? OR u.nickname LIKE ?)");
-      params.push(...Array(3).fill("%" + req.query.q + "%"));
+      where.push(
+        "(p.title LIKE ? OR p.body LIKE ? OR u.nickname LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?))",
+      );
+      params.push(...Array(4).fill("%" + req.query.q + "%"));
     }
     if (req.query.tag) {
       where.push("EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value=?)");
@@ -208,14 +211,21 @@ export function createApp({
       where.push("p.status=?");
       params.push(String(req.query.status));
     }
+    const orders = {
+      latest: "p.created_at DESC,p.id DESC",
+      rating:
+        "(SELECT coalesce(avg(score),0) FROM ratings WHERE post_id=p.id) DESC,p.created_at DESC,p.id DESC",
+      comments:
+        "(SELECT count(*) FROM comments WHERE post_id=p.id AND status='ACTIVE') DESC,p.created_at DESC,p.id DESC",
+    };
+    const sort = String(req.query.sort || "latest");
+    if (!Object.hasOwn(orders, sort)) fail(400, "排序方式错误");
     const base =
       " FROM posts p JOIN users u ON u.id=p.user_id" +
       (where.length ? " WHERE " + where.join(" AND ") : "");
     return {
       items: all(
-        "SELECT p.*" +
-          base +
-          " ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?",
+        "SELECT p.*" + base + " ORDER BY " + orders[sort] + " LIMIT ? OFFSET ?",
         ...params,
         s,
         (p - 1) * s,
@@ -304,9 +314,18 @@ export function createApp({
     ),
   );
   app.get("/api/posts", (req, res) => ok(res, listing(req)));
-  app.get("/api/posts/:id", (req, res) =>
-    ok(res, mapped(visible(req.params.id))),
-  );
+  app.get("/api/posts/:id", (req, res) => {
+    const token = String(req.headers.authorization || "").replace(
+      /^Bearer /,
+      "",
+    );
+    const viewer = one(
+      "SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>? AND u.status='ACTIVE'",
+      digest(token),
+      now(),
+    );
+    ok(res, mapped(visible(req.params.id), viewer?.id));
+  });
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 30 * 1024 * 1024, files: 1 },
@@ -667,6 +686,7 @@ export function createApp({
         now(),
       );
     }
+    installDemoPhotos(db, uploads);
     console.log(
       `首次演示账号 admin / demo / river，共用初始密码：${password}（仅本机显示，请自行保存）`,
     );
