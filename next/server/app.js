@@ -182,8 +182,10 @@ export function createApp({
       params.push(...Array(4).fill("%" + req.query.q + "%"));
     }
     if (req.query.tag) {
-      where.push("EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value=?)");
-      params.push(String(req.query.tag));
+      const tags = [].concat(req.query.tag).filter(Boolean);
+      // A post matches when every requested tag is present in its stored tags.
+      where.push("NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT value FROM json_each(p.tags))");
+      params.push(JSON.stringify(tags));
     }
     if (req.query.topic) {
       where.push("p.topic_id=?");

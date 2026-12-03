@@ -1,0 +1,13 @@
+.filter-button {
+  margin: 0;
+  padding: 12rpx 22rpx;
+  line-height: 1.6;
+  font-size: 24rpx;
+  color: #395237;
+  background: #e9f0dd;
+}
+
+.filter-button.is-selected {
+  color: #fff;
+  background: #254e38;
+}

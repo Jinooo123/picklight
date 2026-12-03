@@ -434,6 +434,59 @@ test("首页日期按北京时间含首尾，倒置时阻止查询，修正或�
   assert.deepEqual(titles(), ["区间后", "结束日最后一刻", "起始日零点", "区间前"]);
 });
 
+test("原生发现页多标签和日期取交集，筛选后分页、移除单项和空结果重置", async (t) => {
+  const { base, signup, db } = await fixture(t);
+  const { page, api, listRequests } = nativeHome(base, await signup("reader"));
+  const tagA = "校园&生活";
+  const tagB = "光,影";
+  const at = db.prepare("UPDATE posts SET created_at=? WHERE id=?");
+  async function publish(title, tags, time) {
+    const item = await api.request("/posts", "POST", { ...post, title, tags });
+    at.run(time, item.id);
+    return item.id;
+  }
+  const matches = [];
+  for (let i = 0; i < 11; ++i) {
+    // 北京时间 12 月 2 日零点，在同一个时间发布的帖子按 id 倒序。
+    matches.unshift(await publish("夜读 " + i, [tagA, tagB], "2026-12-01T16:00:00.000Z"));
+  }
+  await publish("夜读 仅甲", [tagA], "2026-12-02T12:00:00Z");
+  await publish("夜读 相似标签", [tagB, tagA + "周"], "2026-12-02T12:00:00Z");
+  await publish("上个月的夜读", [tagA, tagB], "2026-11-30T12:00:00Z");
+  await publish("晨跑", [tagA, tagB], "2026-12-02T12:00:00Z");
+
+  const toggle = tag => page.tag({ currentTarget: { dataset: { tag } } });
+  const remove = (key, tag) => page.removeFilter({ currentTarget: { dataset: { key, tag } } });
+  await toggle(tagA);
+  await toggle(tagB);
+  await page.date({ currentTarget: { dataset: { key: "from" } }, detail: { value: "2026-12-02" } });
+  page.input({ detail: { value: "夜读" } });
+  await page.search();
+  assert.equal(page.data.total, matches.length);
+  assert.deepEqual(Array.from(page.data.items, p => p.id), matches.slice(0, 10));
+
+  page.input({ detail: { value: "尚未确认" } });
+  await page.onReachBottom();
+  assert.deepEqual(Array.from(page.data.items, p => p.id), matches);
+  const query = new URL(listRequests.at(-1)).searchParams;
+  assert.deepEqual(query.getAll("tag"), [tagA, tagB]);
+  assert.equal(query.get("q"), "夜读");
+  assert.equal(query.get("from"), "2026-12-02");
+  await remove("tag", tagB);
+  assert.equal(page.data.page, 1);
+  assert.equal(page.data.total, 12);
+  await remove("from");
+  assert.equal(page.data.total, 13);
+  await remove("q");
+  assert.equal(page.data.total, 14);
+  await toggle("不存在的标签");
+  assert.equal(page.data.total, 0);
+  assert.deepEqual(Array.from(page.data.items), []);
+  await page.clear();
+  assert.equal(page.data.total, 15);
+  assert.deepEqual(Array.from(page.data.selectedTags), []);
+});
+
 test("排序使用服务端全量评分与评论，详情恢复当前用户评分", async (t) => {
   const { req, signup } = await fixture(t),
     a = await signup("author"),
