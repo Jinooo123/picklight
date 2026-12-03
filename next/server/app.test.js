@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import vm from "node:vm";
 import os from "node:os";
 import path from "node:path";
 import { createApp } from "./app.js";
@@ -299,11 +300,7 @@ test("日期边界拒绝与媒体独立发布", async (t) => {
   );
 });
 
-test("原生小程序页面与适配器连接真实 API（不代替微信渲染验收）", async (t) => {
-  const { base, signup } = await fixture(t);
-  const u = await signup("native");
-  const { readFileSync } = await import("node:fs");
-  const vm = await import("node:vm");
+function nativeHome(base, u) {
   const store = { "moment-token": u.token, "moment-user": u.user };
   const listRequests = [];
   const wx = {
@@ -340,12 +337,17 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
   page.setData = function (v) {
     Object.assign(this.data, v);
   };
+  return { page, api: module.exports, listRequests, wx };
+}
+
+test("原生小程序页面与适配器连接真实 API（不代替微信渲染验收）", async (t) => {
+  const { base, signup } = await fixture(t);
+  const { page, api, listRequests } = nativeHome(base, await signup("native"));
   await page.onLoad?.();
   await page.onShow();
   assert.equal(listRequests.length, 1);
   assert.equal(page.data.error, "");
   assert.equal(page.data.total, 0);
-  const api = module.exports;
   const p = await api.request("/posts", "POST", { ...post, tags: ["原生端"] });
   assert.equal(p.title, post.title);
   await page.onShow();
@@ -388,6 +390,139 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
     );
     assert.ok(wxml.includes("<view"));
   }
+});
+
+test("首页日期按北京时间含首尾，倒置时阻止查询，修正或重置后恢复", async (t) => {
+  const { base, signup, db } = await fixture(t);
+  const { page, api, listRequests } = nativeHome(base, await signup("native"));
+  const changeDate = (key, value) => page.date({ currentTarget: { dataset: { key } }, detail: { value } });
+  const titles = () => Array.from(page.data.items, item => item.title);
+  const setTime = db.prepare("UPDATE posts SET created_at=? WHERE id=?");
+  for (const [title, utc] of [
+    ["区间前", "2026-12-01T15:59:59.999Z"],
+    ["起始日零点", "2026-12-01T16:00:00.000Z"],
+    ["结束日最后一刻", "2026-12-03T15:59:59.999Z"],
+    ["区间后", "2026-12-03T16:00:00.000Z"],
+  ]) {
+    const created = await api.request("/posts", "POST", { ...post, title });
+    setTime.run(utc, created.id);
+  }
+
+  await changeDate("to", "2026-12-03");
+  assert.deepEqual(titles(), ["结束日最后一刻", "起始日零点", "区间前"]);
+  await changeDate("from", "2026-12-02");
+  assert.deepEqual(titles(), ["结束日最后一刻", "起始日零点"]);
+  assert.deepEqual(Array.from(page.data.items, item => item.date), ["2026-12-03", "2026-12-02"]);
+
+  const pendingList = page.onPullDownRefresh();
+  const count = listRequests.length;
+  await changeDate("from", "2026-12-04");
+  assert.equal(page.data.invalidDateRange, true);
+  await page.onPullDownRefresh();
+  await page.onShow();
+  await page.onReachBottom();
+  await pendingList;
+  assert.equal(listRequests.length, count);
+  assert.deepEqual(titles(), []);
+  assert.equal(page.data.loading, false);
+
+  await changeDate("from", "2026-12-03");
+  assert.equal(page.data.invalidDateRange, false);
+  assert.deepEqual(titles(), ["结束日最后一刻"]);
+  await page.clear();
+  assert.equal(page.data.page, 1);
+  assert.deepEqual(titles(), ["区间后", "结束日最后一刻", "起始日零点", "区间前"]);
+});
+
+test("从第二页进入详情并评论，返回时保留原结果，手动刷新仍回第一页", async (t) => {
+  const { base, signup } = await fixture(t);
+  const { page: home, api, wx, listRequests } = nativeHome(base, await signup("reader"));
+  for (let i = 0; i < 11; i++) {
+    await api.request("/posts", "POST", { ...post, title: "校园 " + i });
+  }
+  await home.tag({ currentTarget: { dataset: { tag: "校园" } } });
+  await home.onReachBottom();
+  const last = home.data.items[10];
+  const before = listRequests.length;
+  let navigation;
+  wx.navigateTo = options => { navigation = options; };
+  wx.showToast = () => {};
+  home.detail({ currentTarget: { dataset: { id: last.id } } });
+  assert.equal(navigation.url, "/pages/detail/detail?id=" + last.id);
+
+  let detail;
+  vm.runInNewContext(readFileSync(new URL("../miniprogram/pages/detail/detail.js", import.meta.url), "utf8"), {
+    require: () => api, Page: definition => { detail = definition; }, wx,
+  });
+  detail.id = last.id;
+  detail.setData = patch => Object.assign(detail.data, patch);
+  detail.getOpenerEventChannel = () => ({ emit: (name, data) => navigation.events[name](data) });
+  detail.input({ detail: { value: "今日份校园记录" } });
+  await detail.send();
+  assert.equal(detail.data.total, 1);
+  // setData 替身记录微信接收到的字段路径，可检查是否精确更新末页卡片。
+  assert.equal(home.data["items[10].commentCount"], 1);
+  await home.onShow();
+  assert.equal(listRequests.length, before);
+  assert.equal(home.data.page, 2);
+  assert.equal(home.data.items[10].id, last.id);
+  assert.deepEqual(Array.from(home.data.selectedTags), ["校园"]);
+  await home.onPullDownRefresh();
+  assert.equal(home.data.page, 1);
+  assert.equal(home.data.items.length, 10);
+});
+
+test("原生发现页多标签和日期取交集，筛选后分页、移除单项和空结果重置", async (t) => {
+  const { base, signup, db } = await fixture(t);
+  const { page, api, listRequests } = nativeHome(base, await signup("reader"));
+  const tagA = "校园&生活";
+  const tagB = "光,影";
+  const at = db.prepare("UPDATE posts SET created_at=? WHERE id=?");
+  async function publish(title, tags, time) {
+    const item = await api.request("/posts", "POST", { ...post, title, tags });
+    at.run(time, item.id);
+    return item.id;
+  }
+  const matches = [];
+  for (let i = 0; i < 11; ++i) {
+    // 北京时间 12 月 2 日零点，在同一个时间发布的帖子按 id 倒序。
+    matches.unshift(await publish("夜读 " + i, [tagA, tagB], "2026-12-01T16:00:00.000Z"));
+  }
+  await publish("夜读 仅甲", [tagA], "2026-12-02T12:00:00Z");
+  await publish("夜读 相似标签", [tagB, tagA + "周"], "2026-12-02T12:00:00Z");
+  await publish("上个月的夜读", [tagA, tagB], "2026-11-30T12:00:00Z");
+  await publish("晨跑", [tagA, tagB], "2026-12-02T12:00:00Z");
+
+  const toggle = tag => page.tag({ currentTarget: { dataset: { tag } } });
+  const remove = (key, tag) => page.removeFilter({ currentTarget: { dataset: { key, tag } } });
+  await toggle(tagA);
+  await toggle(tagB);
+  await page.date({ currentTarget: { dataset: { key: "from" } }, detail: { value: "2026-12-02" } });
+  page.input({ detail: { value: "夜读" } });
+  await page.search();
+  assert.equal(page.data.total, matches.length);
+  assert.deepEqual(Array.from(page.data.items, p => p.id), matches.slice(0, 10));
+
+  page.input({ detail: { value: "尚未确认" } });
+  await page.onReachBottom();
+  assert.deepEqual(Array.from(page.data.items, p => p.id), matches);
+  const query = new URL(listRequests.at(-1)).searchParams;
+  assert.deepEqual(query.getAll("tag"), [tagA, tagB]);
+  assert.equal(query.get("q"), "夜读");
+  assert.equal(query.get("from"), "2026-12-02");
+  await remove("tag", tagB);
+  assert.equal(page.data.page, 1);
+  assert.equal(page.data.total, 12);
+  await remove("from");
+  assert.equal(page.data.total, 13);
+  await remove("q");
+  assert.equal(page.data.total, 14);
+  await toggle("不存在的标签");
+  assert.equal(page.data.total, 0);
+  assert.deepEqual(Array.from(page.data.items), []);
+  await page.clear();
+  assert.equal(page.data.total, 15);
+  assert.deepEqual(Array.from(page.data.selectedTags), []);
 });
 
 test("排序使用服务端全量评分与评论，详情恢复当前用户评分", async (t) => {

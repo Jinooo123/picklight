@@ -14,7 +14,7 @@
 | GET | /topics | 主题列表，含公开内容数量 |
 | GET | /tags | 最多20个公开内容标签及数量 |
 | POST | /media | 已登录；multipart字段file；返回id,url,type |
-| GET | /posts | page默认1，pageSize默认12最大50，q、tag、topic、from、to可选 |
+| GET | /posts | page默认1，pageSize默认12最大50，q、tag、topic、from、to可选，tag 可重复传入 |
 | GET | /posts/:id | 公开内容详情；不可见返回404 |
 | POST | /posts | 已登录；title(1-60字)、body(最多2000字)、tags(最多5个、每个1-16字)、topicId可空、mediaIds数组；正文与媒体至少一项 |
 | PUT | /posts/:id | 作者；与发布相同完整字段，媒体重新绑定 |
@@ -31,6 +31,8 @@
 | GET | /admin/audit | 管理员；最近100条管理操作 |
 
 分页返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
+
+动态检索中，每个 `tag` 对应一个精确标签名。多个标签取交集，重复标签算一次，空标签忽略。关键词、标签和起止日期同时生效。服务端筛选后计算 `total` 并分页。例如，`GET /api/posts?tag=校园&tag=光影&from=2026-12-01&to=2026-12-03` 返回北京时间 12 月 1 日至 3 日同时带这两个标签的动态。客户端分别对每个标签值进行 URL 编码。
 
 文件 url 相对服务端根地址；未发布的上传文件须通过query token访问；发布后无需token。客户端不得把原始文件路径作为媒体ID。视频不能与其他媒体混发。
 

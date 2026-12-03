@@ -20,7 +20,7 @@ Page({
     const u = wx.getStorageSync("moment-user");
     this.setData({ userId: u ? u.id : null, role: u ? u.role : "" });
   },
-  async load() {
+  async load(notifyHome = false) {
     try {
       const p = await a.request("/posts/" + this.id);
       const c = await a.request("/posts/" + this.id + "/comments");
@@ -31,6 +31,10 @@ Page({
         page: 1,
         error: "",
       });
+      if (notifyHome === true) {
+        const { id, average, commentCount } = p;
+        this.getOpenerEventChannel?.()?.emit?.("engagementChanged", { id, average, commentCount });
+      }
     } catch (e) {
       this.setData({ error: e.message });
     }
@@ -55,7 +59,7 @@ Page({
       const n = Number(e.currentTarget.dataset.n);
       await a.request("/posts/" + this.id + "/rating", "PUT", { score: n });
       this.setData({ score: n });
-      await this.load();
+      await this.load(true);
       wx.showToast({ title: "评分已保存" });
     } catch (e) {
       a.report(e);
@@ -71,7 +75,7 @@ Page({
         body: this.data.body,
       });
       this.setData({ body: "" });
-      await this.load();
+      await this.load(true);
     } catch (e) {
       a.report(e);
     } finally {
@@ -81,7 +85,7 @@ Page({
   async remove(e) {
     try {
       await a.request("/comments/" + e.currentTarget.dataset.id, "DELETE");
-      await this.load();
+      await this.load(true);
     } catch (e) {
       a.report(e);
     }
