@@ -437,15 +437,24 @@ small {
 .active-query {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
   color: #c1c9d8;
   font-size: 13px;
   margin: -4px 0 18px;
 }
-.active-query span {
+.active-query button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
   padding: 6px 10px;
   background: #ffffff0a;
   border-radius: 5px;
+}
+.active-query .clear-query {
+  background: transparent;
+  text-decoration: underline;
 }
 .photo-grid {
   display: grid;
@@ -1435,6 +1444,12 @@ small {
 .rating-stars button {
   padding: 2px;
 }
+.rating-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 24px;
+}
 .rating-panel > div:last-child > small {
   font-size: 10px;
   color: #999;
@@ -1457,6 +1472,11 @@ small {
   gap: 12px;
   padding: 15px 0;
   border-bottom: 1px solid #efebe6;
+}
+.comment-paging {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0;
 }
 .comment-copy {
   flex: 1;

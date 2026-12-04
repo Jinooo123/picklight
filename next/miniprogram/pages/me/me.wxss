@@ -1,0 +1,7 @@
+page { background: #0e1622; color: #edf1f8; }
+.heading { font-family: KaiTi, STKaiti, serif; font-weight: 400; }
+.eyebrow, .muted, .meta, .empty { color: #b8c3d4; }
+.card, .hero { background: #171f2c; border: 1rpx solid #2d394b; }
+.body { margin-top: 8rpx; color: #d3dbe7; }
+button.secondary { color: #e0e5ed; background: #253043; border-color: #455166; }
+.card input + input { margin-top: 16rpx; }

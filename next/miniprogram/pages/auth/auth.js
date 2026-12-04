@@ -11,11 +11,15 @@ Page({
   input(e) {
     this.setData({ [e.currentTarget.dataset.key]: e.detail.value });
   },
+  onUnload() {
+    this.unloaded = true;
+  },
   toggle() {
+    if (this.data.busy) return;
     this.setData({ register: !this.data.register, error: "" });
   },
   async submit() {
-    if (this.data.busy) return;
+    if (this.unloaded || this.data.busy) return;
     this.setData({ busy: true, error: "" });
     try {
       const b = await a.request(
@@ -27,14 +31,16 @@ Page({
           password: this.data.password,
         },
       );
+      // 离开登录页即取消这次登录，迟到的回包不能再写会话或退栈。
+      if (this.unloaded) return;
       wx.setStorageSync("moment-token", b.token);
       wx.setStorageSync("moment-user", b.user);
       getApp().globalData.user = b.user;
       wx.navigateBack();
     } catch (e) {
-      this.setData({ error: e.message });
+      if (!this.unloaded) this.setData({ error: e.message });
     } finally {
-      this.setData({ busy: false });
+      if (!this.unloaded) this.setData({ busy: false });
     }
   },
 });

@@ -1,4 +1,5 @@
 const a = require("../../api");
+const closedPasswordForm = { passwordOpen: false, oldPassword: "", password: "" };
 Page({
   data: {
     user: null,
@@ -6,20 +7,30 @@ Page({
     page: 1,
     total: 0,
     error: "",
-    passwordOpen: false,
-    oldPassword: "",
-    password: "",
+    ...closedPasswordForm,
+    changingPassword: false,
   },
   async onShow() {
     const user = wx.getStorageSync("moment-user") || null;
+    const token = wx.getStorageSync("moment-token") || "";
+    if (token !== this.sessionToken || user?.id !== this.data.user?.id)
+      this.setData({ items: [], total: 0, page: 1, error: "", ...closedPasswordForm, changingPassword: false });
+    this.sessionToken = token;
     this.setData({ user });
-    if (user) this.load();
+    if (user) return this.load();
+  },
+  onHide() {
+    if (this.data.passwordOpen) this.setData(closedPasswordForm);
   },
   async load(more = false) {
     if (typeof more !== "boolean") more = false;
+    const token = wx.getStorageSync("moment-token");
+    const version = (this.readVersion || 0) + 1;
+    this.readVersion = version;
     try {
       const p = more ? this.data.page + 1 : 1;
       const b = await a.request("/me/posts?page=" + p);
+      if (this.readVersion !== version || wx.getStorageSync("moment-token") !== token) return;
       this.setData({
         items: more
           ? this.data.items.concat(b.items.map(a.post))
@@ -29,14 +40,14 @@ Page({
         error: "",
       });
     } catch (e) {
-      this.setData({ error: e.message });
+      if (this.readVersion === version && wx.getStorageSync("moment-token") === token) this.setData({ error: e.message });
     }
   },
   onReachBottom() {
     if (this.data.items.length < this.data.total) this.load(true);
   },
   login() {
-    wx.navigateTo({ url: "/pages/auth/auth" });
+    a.login();
   },
   edit(e) {
     getApp().globalData.edit = this.data.items.find(
@@ -58,41 +69,40 @@ Page({
     }
   },
   async logout() {
+    const token = wx.getStorageSync("moment-token");
     try {
       await a.request("/auth/logout", "POST");
     } catch (e) {
-      a.report(e);
+      if (e.statusCode !== 401) a.report(e);
     }
-    wx.removeStorageSync("moment-token");
-    wx.removeStorageSync("moment-user");
-    getApp().globalData.user = null;
-    this.setData({ user: null, items: [] });
+    if (a.clearSession(token)) this.onShow();
   },
   toggle() {
-    this.setData({ passwordOpen: !this.data.passwordOpen });
+    if (!this.data.changingPassword)
+      this.setData({ ...closedPasswordForm, passwordOpen: !this.data.passwordOpen });
   },
   input(e) {
-    this.setData({ [e.currentTarget.dataset.key]: e.detail.value });
+    if (this.data.passwordOpen && !this.data.changingPassword)
+      this.setData({ [e.currentTarget.dataset.key]: e.detail.value });
   },
   async changePassword() {
+    const token = wx.getStorageSync("moment-token");
+    const { passwordOpen, changingPassword, oldPassword, password } = this.data;
+    if (!passwordOpen || changingPassword || !token || token !== this.sessionToken) return;
+    if (!oldPassword || password.length < 8 || password.length > 64) {
+      a.report(new Error("请填写原密码和 8-64 位新密码"));
+      return;
+    }
+    this.setData({ changingPassword: true });
     try {
-      await a.request("/me/password", "PUT", {
-        oldPassword: this.data.oldPassword,
-        password: this.data.password,
-      });
-      wx.removeStorageSync("moment-token");
-      wx.removeStorageSync("moment-user");
-      getApp().globalData.user = null;
-      this.setData({
-        user: null,
-        items: [],
-        passwordOpen: false,
-        oldPassword: "",
-        password: "",
-      });
+      await a.request("/me/password", "PUT", { oldPassword, password });
+      if (!a.clearSession(token)) return;
+      this.onShow();
       wx.showToast({ title: "请重新登录", icon: "none" });
     } catch (e) {
-      a.report(e);
+      if (wx.getStorageSync("moment-token") === token && this.data.passwordOpen) a.report(e);
+    } finally {
+      if (wx.getStorageSync("moment-token") === token) this.setData({ changingPassword: false });
     }
   },
 });

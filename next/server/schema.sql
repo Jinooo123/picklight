@@ -7,6 +7,19 @@ CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),post_id INTEGER REFERENCES posts(id),url TEXT NOT NULL UNIQUE,type TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ratings(post_id INTEGER REFERENCES posts(id),user_id INTEGER REFERENCES users(id),score INTEGER CHECK(score BETWEEN 1 AND 5),PRIMARY KEY(post_id,user_id));
 CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY,post_id INTEGER REFERENCES posts(id),user_id INTEGER REFERENCES users(id),body TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'ACTIVE',created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rating_sequences(
+  session_token TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+  post_id INTEGER NOT NULL REFERENCES posts(id),
+  sequence INTEGER NOT NULL,
+  PRIMARY KEY(session_token,post_id)
+);
+CREATE TABLE IF NOT EXISTS comment_requests(
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  post_id INTEGER NOT NULL REFERENCES posts(id),
+  request_id TEXT NOT NULL,
+  comment_id INTEGER NOT NULL REFERENCES comments(id),
+  PRIMARY KEY(user_id,post_id,request_id)
+);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),action TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,admin_id INTEGER REFERENCES users(id),target_type TEXT,target_id INTEGER,action TEXT,created_at TEXT);
 CREATE INDEX IF NOT EXISTS post_created ON posts(status,created_at);

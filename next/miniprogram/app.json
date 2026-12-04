@@ -8,16 +8,18 @@
   ],
   "window": {
     "navigationBarTitleText": "片刻 MOMENT",
-    "navigationBarBackgroundColor": "#f6f7f3",
+    "navigationBarBackgroundColor": "#fcfaf8",
     "navigationBarTextStyle": "black",
-    "backgroundColor": "#f6f7f3"
+    "backgroundColor": "#fcfaf8"
   },
   "tabBar": {
-    "color": "#8a957f",
-    "selectedColor": "#254e38",
+    "color": "#abb5c5",
+    "selectedColor": "#ff976c",
+    "backgroundColor": "#151c27",
+    "borderStyle": "black",
     "list": [
-      { "pagePath": "pages/home/home", "text": "发现片刻" },
-      { "pagePath": "pages/editor/editor", "text": "记录" },
+      { "pagePath": "pages/home/home", "text": "发现" },
+      { "pagePath": "pages/editor/editor", "text": "发布" },
       { "pagePath": "pages/me/me", "text": "我的回忆" }
     ]
   },
