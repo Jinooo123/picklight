@@ -19,7 +19,7 @@
         disabled="{{changingPassword || !oldPassword || !password}}">保存并重新登录</button>
     </view>
     <view class="error" wx:if="{{error}}" bindtap="load">{{error}} · 点击重试</view>
-    <view class="card" wx:for="{{items}}" wx:key="id">
+    <view class="card" wx:for="{{items}}" wx:key="id" bindtap="detail" data-id="{{item.id}}">
       <view class="card-title">{{item.title}}</view>
       <view class="body">{{item.body}}</view>
       <view class="meta">
@@ -27,8 +27,8 @@
         <text>{{item.status==='HIDDEN'?'已下架':'已发布'}}</text>
       </view>
       <view class="row">
-        <button wx:if="{{item.status==='PUBLISHED'}}" class="secondary" bindtap="edit" data-id="{{item.id}}">编辑</button>
-        <button class="danger" bindtap="remove" data-id="{{item.id}}">删除</button>
+        <button wx:if="{{item.status==='PUBLISHED'}}" class="secondary" catchtap="edit" data-id="{{item.id}}">编辑</button>
+        <button class="danger" catchtap="remove" data-id="{{item.id}}">删除</button>
       </view>
     </view>
     <view class="empty" wx:if="{{!items.length}}">还没有记录，今天就开始吧。</view>
