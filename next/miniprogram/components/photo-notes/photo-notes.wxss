@@ -1,0 +1,136 @@
+.photo-notes {
+  padding-bottom: 48rpx;
+  color: #20342e;
+  background: #faf7f1;
+  line-height: 1.55;
+}
+.photo-notes .control {
+  box-sizing: border-box;
+  margin: 0;
+  border: 0;
+  padding: 0 16rpx;
+  width: auto;
+  min-width: 0;
+  min-height: 40px;
+  border-radius: 10rpx;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: 25rpx;
+  line-height: 1.35;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10rpx;
+}
+.photo-notes .control::after { border: 0; }
+.photo-notes .control[disabled] { opacity: .48; }
+.photo-toolbar, .photo-heading, .photo-controls, .photo-switch, .marker-bar, .frame-actions, .note-pager,
+.selected-note, .note-row, .compose-controls, .notes-heading, .search-field, .filter-controls {
+  display: flex;
+  align-items: center;
+}
+.photo-toolbar { justify-content: space-between; gap: 20rpx; padding-bottom: 20rpx; }
+.photo-heading { gap: 16rpx; }
+.photo-title, .notes-heading { font-family: "Songti SC", "Noto Serif CJK SC", serif; font-weight: 600; }
+.photo-title { font-size: 44rpx; letter-spacing: 1rpx; line-height: 1.15; }
+.photo-index { padding-left: 14rpx; border-left: 2rpx solid #cac9bb; color: #57675e; font-size: 24rpx; font-variant-numeric: tabular-nums; }
+.photo-notes .photo-back { padding-right: 0; color: #465c50; }
+.chevron { display: inline-block; width: 11rpx; height: 11rpx; border-top: 3rpx solid currentColor; border-right: 3rpx solid currentColor; transform: rotate(45deg); }
+.chevron.left { transform: rotate(-135deg); }
+
+.photo-frame { overflow: hidden; border-radius: 22rpx; background: #1c302e; color: #faf7f1; }
+/* 标记以照片坐标为中心，四边留出半个标记和选中轮廓的空间。 */
+.photo-stage {
+  position: relative;
+  margin: calc(25rpx + 5px) calc(36rpx + 5px);
+  height: 560rpx;
+  max-height: 48vh;
+  min-height: 210rpx;
+}
+.photo-image { display: block; width: 100%; height: 100%; }
+.photo-surface, .image-error { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
+.photo-notes .image-error { padding: 0 28rpx; border: 1px solid #88a398; color: #fff; background: #243d37; }
+.photo-notes .photo-marker, .draft-marker {
+  box-sizing: border-box;
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  min-width: 50rpx;
+  height: 50rpx;
+  min-height: 0;
+  border-radius: 100rpx;
+  border: 2px solid #fcfaf1;
+  background: #243d37;
+  color: white;
+  box-shadow: 0 1px 4px #13231fcc;
+  font: 700 24rpx/1 sans-serif;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.photo-notes .photo-marker.active, .draft-marker {
+  z-index: 1;
+  background: #ad4b2e;
+  box-shadow: 0 0 0 3px #edb68b, 0 2px 6px #152822;
+}
+.draft-marker { border-style: dashed; }
+.draft-marker, .picking .photo-marker { pointer-events: none; }
+.photo-surface.picking { box-shadow: inset 0 0 0 2px #edb68b; }
+.marker-bar { min-height: 72rpx; justify-content: space-between; flex-wrap: wrap; column-gap: 8rpx; padding: 0 12rpx; border-top: 1px solid #40524d; }
+.frame-actions, .note-pager { min-width: 0; }
+.frame-actions .control { padding: 0 12rpx; color: #f6f7f0; font-size: 24rpx; }
+.frame-actions .marker-toggle { color: #c9d8cb; }
+.note-pager .control { width: 68rpx; padding: 0; color: white; }
+.pager-position { font-size: 23rpx; font-variant-numeric: tabular-nums; color: #e0e8df; }
+
+.photo-controls { justify-content: space-between; gap: 12rpx; margin-top: 18rpx; }
+.photo-notes .place-note, .photo-notes .note-save {
+  padding: 0 26rpx; border-radius: 100rpx; background: #a9472c; color: white; font-weight: 600;
+}
+.photo-switch { gap: 4rpx; }
+.photo-switch .control { padding: 0 12rpx; color: #455b50; }
+.photo-switch .control[disabled] { color: #70766e; background: transparent; opacity: 1; }
+.pick-hint, .gesture-hint { margin-top: 8rpx; font-size: 24rpx; }
+.pick-hint { color: #8c3d27; }
+.gesture-hint { color: #676e65; }
+
+.selected-note { align-items: flex-start; gap: 18rpx; margin-top: 14rpx; padding: 20rpx 22rpx; border-left: 5rpx solid #ad4b2e; border-radius: 0 12rpx 12rpx 0; background: #f4e9dc; }
+.number { display: inline-flex; align-items: center; justify-content: center; align-self: flex-start; flex-shrink: 0; min-width: 44rpx; height: 44rpx; box-sizing: border-box; padding: 0 6rpx; border-radius: 100rpx; background: #e3e8de; color: #30483b; font: 600 23rpx/1 sans-serif; font-variant-numeric: tabular-nums; }
+.selected-row .number, .selected-note .number { background: #ad4b2e; color: white; }
+.note-copy { flex: 1; min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
+.author { color: #263b31; font-size: 26rpx; font-weight: 600; }
+.body { margin-top: 5rpx; color: #424e43; font-size: 28rpx; line-height: 1.6; white-space: pre-wrap; }
+.selected-note .body { color: #26382c; font-size: 30rpx; }
+.point-notes { margin-top: 14rpx; }
+.point-label { display: block; color: #596458; font-size: 24rpx; }
+.point-members { width: 100%; margin-top: 6rpx; white-space: nowrap; }
+.point-members .point-member {
+  min-height: 36px; padding: 0 16rpx; margin-right: 8rpx;
+  border: 1px solid #bdbba9; border-radius: 100rpx; color: #30483b;
+  background: #faf7f1; vertical-align: middle; font-variant-numeric: tabular-nums;
+}
+.point-members .point-member.current { border-color: #30483b; background: #30483b; color: white; }
+.photo-notes .same-point { margin-top: 8rpx; padding: 0 18rpx; min-height: 36px; border: 1px solid #c6af98; border-radius: 100rpx; color: #75391f; font-size: 24rpx; }
+.note-compose { margin-top: 16rpx; padding: 20rpx; border: 1px solid #c8c7b8; border-radius: 16rpx; background: #fffdf8; }
+.note-input { box-sizing: border-box; width: 100%; height: 150rpx; padding: 14rpx 16rpx; border: 1px solid #c6cbbe; border-radius: 10rpx; color: #20342e; background: #faf8f2; font-size: 28rpx; }
+.compose-controls { justify-content: flex-end; flex-wrap: wrap; gap: 6rpx; margin-top: 14rpx; }
+.character-count { margin-right: auto; color: #627064; font-size: 24rpx; font-variant-numeric: tabular-nums; }
+.note-error { padding: 12rpx 0; color: #8e3522; font-size: 26rpx; }
+.note-error .link { text-decoration: underline; }
+
+.notes-heading { justify-content: space-between; gap: 14rpx; margin: 32rpx 0 16rpx; padding-top: 26rpx; border-top: 1px solid #d9d9ca; color: #24392e; font-size: 35rpx; }
+.note-count { color: #5c695e; font: 500 25rpx/1 sans-serif; font-variant-numeric: tabular-nums; }
+.search-field { gap: 14rpx; min-height: 76rpx; padding: 0 20rpx; border: 1px solid #c9cebf; border-radius: 12rpx; background: #fffefa; }
+.note-search { display: block; flex: 1; min-width: 0; height: 76rpx; padding: 0; background: transparent; border: 0; color: #243b31; font-size: 27rpx; }
+.filter-controls { flex-wrap: wrap; gap: 8rpx; margin: 8rpx 0; }
+.filter-controls .control { min-height: 36px; font-size: 24rpx; }
+.photo-notes .mine-filter, .photo-notes .note-sort { border: 1px solid #cfd2c5; border-radius: 100rpx; padding: 0 18rpx; }
+.photo-notes .mine-filter.filter-on { border-color: #29463b; background: #29463b; color: white; }
+.photo-notes .reset-filters { margin-left: auto; color: #75432d; }
+.list-state, .empty-results { margin-top: 14rpx; padding: 24rpx 0; color: #5c695e; font-size: 26rpx; }
+.note-row { align-items: flex-start; gap: 18rpx; padding: 20rpx 10rpx; border-bottom: 1px solid #e1e2d6; }
+.selected-row { border-radius: 10rpx; background: #f4e9dc; }
+.note-row .note-remove { flex-shrink: 0; min-height: 36px; padding: 0 12rpx; color: #91432d; font-size: 24rpx; }

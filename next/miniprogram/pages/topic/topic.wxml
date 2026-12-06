@@ -1,0 +1,23 @@
+<view class="page">
+  <block wx:if="{{topic}}">
+    <view class="heading">{{topic.title}}</view>
+    <view class="body" wx:if="{{topic.description}}">{{topic.description}}</view>
+    <button class="add-memory" bindtap="addMemory">添加回忆</button>
+    <view class="section">话题作品 <text wx:if="{{page}}" class="small">（{{total}}）</text></view>
+    <view wx:for="{{items}}" wx:key="id" class="card topic-post" data-id="{{item.id}}" bindtap="detail" aria-role="button">
+      <view wx:if="{{item.sealed}}" class="sealed-card">
+        <view class="card-title">时光胶囊</view>
+        <view class="small">{{item.unlockLabel}} 开启</view>
+      </view>
+      <block wx:else>
+        <image wx:if="{{item.media.length && item.media[0].type === 'image'}}" class="cover" mode="aspectFill" src="{{item.media[0].url}}" lazy-load />
+        <view class="card-title">{{item.title}}</view>
+        <view class="body" wx:if="{{item.body}}">{{item.body}}</view>
+        <view class="meta topic-byline"><text>{{item.author}}</text><text class="published-at">{{item.publishedAt}}</text></view>
+      </block>
+    </view>
+    <view class="empty" wx:if="{{!items.length && !loading && !error}}">还没有回忆。</view>
+  </block>
+  <view class="notice" wx:if="{{loading}}">正在加载话题作品…</view>
+  <button class="error" wx:if="{{error}}" bindtap="retry">{{error}} · 点击重试</button>
+</view>

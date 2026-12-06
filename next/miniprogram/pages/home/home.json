@@ -1,8 +1,8 @@
 {
   "enablePullDownRefresh": true,
   "navigationBarTitleText": "片刻 MOMENT",
-  "navigationBarBackgroundColor": "#151c27",
+  "navigationBarBackgroundColor": "#131e20",
   "navigationBarTextStyle": "white",
-  "backgroundColor": "#0e1622",
+  "backgroundColor": "#131e20",
   "backgroundTextStyle": "light"
 }

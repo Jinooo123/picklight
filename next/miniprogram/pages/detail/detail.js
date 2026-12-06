@@ -37,6 +37,12 @@ Page({
     page: 1,
     total: 0,
     busy: false,
+    photoId: 0,
+    focusNoteId: 0,
+    sourceNoteId: 0,
+    retrySource: false,
+    galleryIndex: 0,
+    photoNumbers: {},
   },
   onLoad(o) {
     this.id = o.id;
@@ -50,13 +56,13 @@ Page({
   onHide() {
     this.refreshOnShow = true;
     this.readVersion = (this.readVersion || 0) + 1;
+    this.hasMoreComments = false;
+    this.setData({ post: null, score: 0, comments: [], total: 0, page: 1 });
   },
   onShow() {
     this.syncSession();
     if (this.refreshOnShow) {
       this.refreshOnShow = false;
-      this.hasMoreComments = false;
-      this.setData({ post: null, score: 0, comments: [], total: 0, page: 1 });
       return this.load();
     }
   },
@@ -69,6 +75,11 @@ Page({
     if (switchedAccount) {
       changes.body = "";
       changes.score = 0;
+      changes.photoId = 0;
+      changes.focusNoteId = 0;
+      changes.sourceNoteId = 0;
+      changes.retrySource = false;
+      this.returnOrigin = 0;
       this.commentRequestId = null;
       this.draftRevision = (this.draftRevision || 0) + 1;
       this.savedRating = null;
@@ -83,7 +94,7 @@ Page({
   },
   canInteract() {
     const switched = this.syncSession();
-    return a.login() && !switched && !this.data.busy;
+    return !this.data.post?.sealed && a.login() && !switched && !this.data.busy;
   },
   notifyHome(name, details) {
     this.getOpenerEventChannel?.()?.emit?.(name, details);
@@ -92,13 +103,78 @@ Page({
     if (getCurrentPages().length > 1) wx.navigateBack();
     else wx.switchTab({ url: "/pages/home/home" });
   },
-  previewImage(e) {
-    const urls = (this.data.post?.media || []).filter(item => item.type === "image").map(item => item.url);
-    const current = e.currentTarget.dataset.url;
-    if (urls.includes(current)) wx.previewImage({ current, urls });
+  openPhoto(e) {
+    const noteId = Number(e.currentTarget.dataset.noteId) || 0;
+    const mediaId = Number(e.currentTarget.dataset.mediaId);
+    if (noteId && !this.data.comments.some(comment => comment.id === noteId && comment.mediaId === mediaId)) return;
+    this.showPhoto(mediaId, noteId, noteId);
+  },
+  galleryChange(e) {
+    if (e.detail.source === "touch") this.selectGalleryIndex(e.detail.current);
+  },
+  chooseThumbnail(e) {
+    this.selectGalleryIndex(Number(e.currentTarget.dataset.index));
+  },
+  selectGalleryIndex(index) {
+    const photo = this.data.post?.media[index];
+    if (photo && !this.data.photoId && index !== this.data.galleryIndex) {
+      this.galleryMediaId = photo.id;
+      this.setData({ galleryIndex: index });
+    }
+  },
+  switchPhoto(e) {
+    this.showPhoto(e.detail.mediaId, 0);
+  },
+  showPhoto(photoId, focusNoteId, sourceNoteId = this.data.sourceNoteId) {
+    const number = this.data.photoNumbers[photoId];
+    if (!this.data.post || !number) return;
+    this.galleryMediaId = photoId;
+    this.returnOrigin = 0;
+    this.setData({ photoId, focusNoteId, sourceNoteId, retrySource: false, galleryIndex: number - 1 });
+    wx.pageScrollTo({ scrollTop: 0, duration: 0 });
+  },
+  closePhoto() {
+    const origin = this.data.sourceNoteId;
+    this.returnOrigin = origin;
+    this.setData({ photoId: 0, focusNoteId: 0, sourceNoteId: 0 }, () => {
+      if (!origin || (this.returnOrigin === origin && this.data.comments.some(note => note.id === origin))) this.scrollToComment(origin);
+    });
+    if (origin) return this.load();
+    if (!this.readingComments) return this.load("gallery");
+  },
+  scrollToComment(id) {
+    if (this.unloaded || this.refreshOnShow || this.data.photoId || !this.data.post || this.data.post.sealed) return;
+    wx.pageScrollTo(id ? { selector: "#comment-" + id, duration: 0 } : { scrollTop: 0, duration: 0 });
+  },
+  sourceMissing(e) {
+    const id = e.detail.id;
+    if (!this.data.photoId || id !== this.data.sourceNoteId) return;
+    this.clearMissingSource(id);
+    return this.load();
+  },
+  clearMissingSource(id) {
+    this.returnOrigin = 0;
+    this.setData({ sourceNoteId: 0, focusNoteId: 0, retrySource: false, comments: this.data.comments.filter(note => note.id !== id) });
+    a.report(new Error("来源留言已删除或不可见"));
+  },
+  photoUnavailable() {
+    this.returnOrigin = 0;
+    this.setData({ photoId: 0, focusNoteId: 0, sourceNoteId: 0, retrySource: false, post: null });
+    a.report(new Error("这张照片已不可见"));
+    return this.load();
+  },
+  onResize() {
+    this.selectComponent("#photo-notes")?.measure(true);
   },
   showPost(post) {
-    this.setData({ post, score: post.myScore });
+    const photoNumbers = {};
+    post.media.forEach((item, index) => {
+      if (item.type === "image") photoNumbers[item.id] = index + 1;
+    });
+    const missingPhoto = this.data.photoId && !photoNumbers[this.data.photoId];
+    const galleryIndex = (photoNumbers[this.galleryMediaId] || 1) - 1;
+    this.galleryMediaId = post.media[galleryIndex]?.id;
+    this.setData({ post, photoNumbers, galleryIndex, score: post.myScore, ...(missingPhoto ? { photoId: 0, focusNoteId: 0, sourceNoteId: 0 } : {}) });
     const { id, average, commentCount } = post;
     this.notifyHome("engagementChanged", { id, average, commentCount });
   },
@@ -107,42 +183,64 @@ Page({
     this.readVersion = (this.readVersion || 0) + 1;
     this.readingComments = false;
     this.hasMoreComments = false;
-    this.setData({ post: null, comments: [], total: 0, page: 1, score: 0, unavailable: true, error: error.message });
+    this.returnOrigin = 0;
+    this.setData({ post: null, comments: [], total: 0, page: 1, score: 0, unavailable: true, error: error.message, photoId: 0, focusNoteId: 0, sourceNoteId: 0, retrySource: false });
     this.notifyHome("postUnavailable", { id: Number(this.id) });
     return true;
   },
-  async load() {
+  async load(mode) {
+    if (this.refreshOnShow || this.unloaded) return;
     const version = (this.readVersion || 0) + 1;
     const savedRating = this.savedRating;
     this.readVersion = version;
     this.readingComments = true;
-    if (this.data.error) this.setData({ error: "", unavailable: false });
+    if (this.data.error && mode !== "gallery") this.setData({ error: "", unavailable: false });
     try {
       const p = await a.request("/posts/" + this.id);
       if (this.readVersion !== version) return;
       const post = a.post(p);
       // 此次 GET 发出后确认的评分比返回的评分快照更新。
+      if (post.sealed) {
+        this.savedRating = null;
+        this.hasMoreComments = false;
+        this.commentRequestId = null;
+        this.returnOrigin = 0;
+        this.setData({ post, photoId: 0, focusNoteId: 0, sourceNoteId: 0, retrySource: false, score: 0, body: "", comments: [], page: 1, total: 0 });
+        return;
+      }
       if (this.savedRating !== savedRating) Object.assign(post, this.savedRating);
       this.showPost(post);
-      await this.readComments(1, version);
+      if (mode !== "gallery") await this.readComments(1, version, this.data.sourceNoteId || this.returnOrigin);
     } catch (e) {
-      if (this.readVersion === version && !this.handleUnavailable(e)) this.setData({ error: e.message });
+      if (this.readVersion === version && !this.handleUnavailable(e) && mode !== "gallery") this.setData({ error: e.message });
     } finally {
       if (this.readVersion === version) this.readingComments = false;
     }
   },
-  async readComments(page, version) {
+  async readComments(page, version, sourceId) {
     const result = await readCommentWindow(
       a.request, this.id, page, this.data.comments, this.commentOrderVersion,
-      () => this.readVersion === version,
+      () => this.readVersion === version, sourceId,
     );
     if (!result || this.readVersion !== version) return;
     this.commentOrderVersion = result.orderVersion;
     this.hasMoreComments = result.hasMore;
-    this.setData({ comments: result.items, total: result.total, page: result.page, error: "" });
+    const returning = !!sourceId && this.returnOrigin === sourceId;
+    const tracking = returning || (!!sourceId && this.data.sourceNoteId === sourceId);
+    const found = tracking && result.items.some(note => note.id === sourceId);
+    const missing = tracking && !found && !result.sourceSearchIncomplete;
+    this.setData({ comments: result.items, total: result.total, page: result.page, error: "",
+      retrySource: returning && !!result.sourceSearchIncomplete }, () => {
+      if (found && returning && this.returnOrigin === sourceId && this.readVersion === version) {
+        this.returnOrigin = 0;
+        this.scrollToComment(sourceId);
+      }
+    });
+    if (missing) this.clearMissingSource(sourceId);
   },
   async onReachBottom() {
-    if (this.readingComments || !this.hasMoreComments || this.data.error) return;
+    if (this.data.photoId || this.readingComments || !this.hasMoreComments || this.data.error) return;
+    if (this.data.retrySource && this.returnOrigin) return this.load();
     const version = this.readVersion;
     this.readingComments = true;
     try {

@@ -70,8 +70,15 @@ function media(m) {
 function post(p) {
   // 与 /posts 的日期筛选一致，使用北京时间自然日。
   const beijingTime = new Date(Date.parse(p.created_at) + 8 * 60 * 60 * 1000).toISOString();
+  let unlockLabel = "";
+  if (p.unlockAt) {
+    const d = new Date(p.unlockAt);
+    const pad = n => String(n).padStart(2, "0");
+    unlockLabel = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+      " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
   return {
-    ...p,
+    ...p, unlockLabel,
     date: beijingTime.slice(0, 10),
     publishedAt: beijingTime.slice(0, 16).replace("T", " "),
     media: p.media.map(media),

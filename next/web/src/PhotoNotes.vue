@@ -1,0 +1,599 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { ArrowLeft, ArrowUpDown, ChevronLeft, ChevronRight, Eye, EyeOff, ImageOff, MapPin, Search, Trash2 } from "lucide-vue-next";
+import { groupPhotoNotes, selectPhotoNotes } from "../../miniprogram/photo-note-list.js";
+
+const props = defineProps({
+  postId: { type: Number, required: true },
+  photo: { type: Object, required: true },
+  src: { type: String, required: true },
+  title: { type: String, required: true },
+  photoNumber: Number,
+  photoCount: Number,
+  returnToComment: Boolean,
+  checkingOrigin: Boolean,
+  focusRequest: Object,
+  user: Object,
+  session: String,
+  version: Number,
+  request: { type: Function, required: true },
+  needLogin: { type: Function, required: true },
+  onChange: { type: Function, required: true },
+});
+const emit = defineEmits(["close", "unavailable"]);
+const image = ref(null), target = ref(null), pickButton = ref(null), entry = ref(null), heading = ref(null);
+const ratio = ref(0), imageFailed = ref(false), imageAttempt = ref(0);
+const draft = defineModel("draft", { default: null });
+const viewState = defineModel("viewState", { type: Object, required: true });
+const notes = ref([]);
+let pendingPin = !draft.value && viewState.value.handledFocus !== props.focusRequest ? props.focusRequest?.noteId : null;
+if (pendingPin) viewState.value.selectedId = pendingPin;
+const searchInput = ref(null);
+const filtering = computed(() => !!viewState.value.query.trim() || viewState.value.mine);
+const visibleNotes = computed(() => {
+  const { query, mine, oldest } = viewState.value;
+  return selectPhotoNotes(notes.value, { query, mine, oldest, userId: props.user?.id });
+});
+const selectedIndex = computed(() => visibleNotes.value.findIndex(note => note.id === viewState.value.selectedId));
+const selectedNote = computed(() => visibleNotes.value[selectedIndex.value]);
+const markerGroups = computed(() => groupPhotoNotes(visibleNotes.value));
+const selectedGroup = computed(() => {
+  const note = selectedNote.value;
+  return note && markerGroups.value.find(group => group.x === note.x && group.y === note.y);
+});
+const picking = ref(null), status = ref(pendingPin && props.focusRequest?.saved ? "留言已保存。" : "");
+const draftLength = computed(() => Array.from((draft.value?.body || "").trim().normalize("NFKC")).length);
+const fixedDraft = computed(() => draft.value?.unconfirmed || draft.value?.conflict);
+const loading = ref(true), saving = ref(false), error = ref(""), readError = ref("");
+const frameStyle = computed(() => ({
+  width: ratio.value ? `min(100%, ${60 * ratio.value}vh)` : undefined,
+  "--pin-digits": String(notes.value.length).length,
+}));
+let alive = true, readVersion = 0, timer, press, suppressClick = false;
+
+onMounted(() => {
+  load();
+  if (!pendingPin) heading.value?.focus({ preventScroll: true });
+});
+onBeforeUnmount(() => {
+  alive = false;
+  cancelPress();
+});
+watch(() => props.version, load);
+watch(() => props.focusRequest, request => {
+  if (!request?.noteId) return;
+  picking.value = null;
+  viewState.value.selectedId = pendingPin = request.noteId;
+  if (request.saved) error.value = "";
+  status.value = request.saved ? "留言已保存。" : "";
+  load();
+});
+watch([() => viewState.value.query, () => viewState.value.mine], () => {
+  if (!selectedNote.value && notes.value.some(note => note.id === viewState.value.selectedId))
+    viewState.value.selectedId = pendingPin = null;
+});
+watch(() => props.session, () => {
+  cancelPress();
+  picking.value = null;
+  draft.value = null;
+  viewState.value.selectedId = pendingPin = null;
+  status.value = "";
+  error.value = "";
+  viewState.value.markersVisible = true;
+});
+
+function clearFilters() {
+  viewState.value.query = "";
+  viewState.value.mine = false;
+}
+
+async function load() {
+  const version = ++readVersion;
+  loading.value = true;
+  readError.value = "";
+  try {
+    const result = await props.request(`/posts/${props.postId}/media/${props.photo.id}/notes`);
+    if (!alive || readVersion !== version) return;
+    notes.value = result;
+    if (!result.some(n => n.id === viewState.value.selectedId)) {
+      if (pendingPin) {
+        status.value = "这条留言已不在照片上。";
+        heading.value?.focus();
+      }
+      viewState.value.selectedId = null;
+      pendingPin = null;
+    } else await focusPendingPin();
+  } catch (e) {
+    if (!alive || readVersion !== version) return;
+    notes.value = [];
+    if (e.status === 404) emit("unavailable", props.postId);
+    else readError.value = e.message;
+  } finally {
+    if (alive && readVersion === version) loading.value = false;
+  }
+}
+function place(event) {
+  if (!ratio.value || imageFailed.value) return;
+  const box = image.value.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  const x = (event.clientX - box.left) / box.width;
+  const y = (event.clientY - box.top) / box.height;
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) return { x, y };
+}
+async function compose(point, newDraftOnly = false) {
+  if (!point || saving.value || fixedDraft.value || !(await props.needLogin()) || !alive) return;
+  if (newDraftOnly && draft.value) return;
+  if (!draft.value || point.x !== draft.value.x || point.y !== draft.value.y)
+    draft.value = { ...point, body: draft.value?.body || "", requestId: null };
+  picking.value = null;
+  status.value = "";
+  pendingPin = null;
+  viewState.value.selectedId = null;
+  error.value = "";
+  await nextTick();
+  entry.value?.focus();
+}
+async function startPicking() {
+  if (saving.value || fixedDraft.value || !ratio.value || imageFailed.value || !(await props.needLogin()) || !alive) return;
+  picking.value = draft.value ? { x: draft.value.x, y: draft.value.y } : { x: .5, y: .5 };
+  pendingPin = null;
+  status.value = "";
+  await nextTick();
+  target.value?.focus();
+}
+async function cancelPicking() {
+  picking.value = null;
+  await nextTick();
+  (draft.value ? entry.value : pickButton.value)?.focus();
+}
+async function discardDraft() {
+  if (draft.value?.unconfirmed && !window.confirm("放弃本次确认并清空草稿？已经发出的留言会保留。")) return;
+  draft.value = null;
+  error.value = "";
+  await nextTick();
+  pickButton.value?.focus();
+}
+function moveCursor(e) {
+  if (!picking.value || e.altKey || e.metaKey || e.ctrlKey) return;
+  if (e.key === "Escape") { e.preventDefault(); cancelPicking(); return; }
+  const moves = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  const direction = moves[e.key];
+  if (!direction) return;
+  e.preventDefault();
+  const step = e.shiftKey ? .1 : .01;
+  const within = n => Math.max(0, Math.min(1, n));
+  picking.value = { x: within(picking.value.x + direction[0] * step), y: within(picking.value.y + direction[1] * step) };
+}
+function cancelPress() { clearTimeout(timer); press = null; }
+function finishPress() {
+  if (!press) return;
+  const { point } = press;
+  const current = place(press);
+  cancelPress();
+  // 按住期间可能重新排版。只有触点仍对应同一处照片时，才接受本次手势。
+  if (current && current.x === point.x && current.y === point.y) return point;
+  suppressClick = true;
+}
+function startPress(e) {
+  if (!e.isPrimary || e.button !== 0) return;
+  cancelPress();
+  suppressClick = false;
+  const point = place(e);
+  if (!point) return;
+  press = { clientX: e.clientX, clientY: e.clientY, point };
+  timer = setTimeout(() => {
+    const heldPoint = finishPress();
+    suppressClick = true;
+    if (heldPoint) compose(heldPoint);
+  }, 500);
+}
+function abortPress() {
+  if (press) suppressClick = true;
+  cancelPress();
+}
+function movePress(e) {
+  if (press && Math.hypot(press.clientX - e.clientX, press.clientY - e.clientY) > 8) abortPress();
+}
+function clickPhoto(e) {
+  if (e.detail === 0) return picking.value ? compose(picking.value) : startPicking();
+  if (suppressClick || (draft.value && !picking.value)) return;
+  compose(place(e));
+}
+function position(point) { return { left: 100 * point.x + "%", top: 100 * point.y + "%" }; }
+async function imageLoaded(event) {
+  const { naturalWidth, naturalHeight } = event.target;
+  ratio.value = naturalWidth / naturalHeight;
+  imageFailed.value = false;
+  await focusPendingPin();
+}
+async function focusPendingPin() {
+  if (!pendingPin) return;
+  const note = notes.value.find(note => note.id === pendingPin);
+  if (!note) return;
+  if (!selectedNote.value) {
+    if (viewState.value.mine && note.user_id !== props.user?.id) viewState.value.mine = false;
+    if (!visibleNotes.value.some(item => item.id === note.id)) viewState.value.query = "";
+  }
+  if (pendingPin === props.focusRequest?.noteId) viewState.value.handledFocus = props.focusRequest;
+  viewState.value.markersVisible = true;
+  await nextTick();
+  const pin = pendingPin && document.getElementById("photo-note-pin-" + pendingPin);
+  if (pin) { pin.focus(); pendingPin = null; }
+}
+function markerNote(group) {
+  return group === selectedGroup.value ? selectedNote.value : group.notes[0];
+}
+function openMarker(group) {
+  const note = markerNote(group);
+  if (group.notes.length === 1) return locate(note.id, true);
+  return readGroupMember(note);
+}
+async function readGroupMember(note) {
+  viewState.value.selectedId = note.id;
+  viewState.value.markersVisible = true;
+  pendingPin = null;
+  status.value = "";
+  await nextTick();
+  document.getElementById("photo-note-member-" + note.id)?.focus();
+}
+function moveAmongMembers(event) {
+  const members = selectedGroup.value?.notes;
+  if (!members?.length || event.altKey || event.ctrlKey || event.metaKey) return;
+  const last = members.length - 1;
+  const index = members.findIndex(note => note.id === viewState.value.selectedId);
+  let next;
+  switch (event.key) {
+    case "ArrowLeft": next = index > 0 ? index - 1 : last; break;
+    case "ArrowRight": next = index < last ? index + 1 : 0; break;
+    case "Home": next = 0; break;
+    case "End": next = last; break;
+    default: return;
+  }
+  event.preventDefault();
+  readGroupMember(members[next]);
+}
+async function locate(id, fromPin = false) {
+  viewState.value.markersVisible = true;
+  picking.value = null;
+  status.value = "";
+  viewState.value.selectedId = id;
+  pendingPin = fromPin ? null : id;
+  if (!fromPin) return focusPendingPin();
+  await nextTick();
+  document.getElementById("photo-note-row-" + id)?.focus();
+}
+function toggleMarkers() {
+  pendingPin = null;
+  viewState.value.markersVisible = !viewState.value.markersVisible;
+}
+function stepNote(step) {
+  const count = visibleNotes.value.length;
+  if (!count) return;
+  const index = selectedIndex.value;
+  const next = index < 0 ? (step > 0 ? 0 : count - 1) : (index + step + count) % count;
+  viewState.value.selectedId = visibleNotes.value[next].id;
+  viewState.value.markersVisible = true;
+  pendingPin = null;
+  status.value = "";
+}
+async function save() {
+  const note = draft.value;
+  if (!note || note.conflict || saving.value) return;
+  const body = note.body.trim();
+  if (!body || draftLength.value > 500) {
+    error.value = "请填写 1–500 字留言"; return;
+  }
+  const session = props.session;
+  if (!(await props.needLogin()) || !alive || draft.value !== note || session !== props.session || saving.value) return;
+  saving.value = true;
+  error.value = "";
+  try {
+    note.requestId ??= crypto.getRandomValues(new Uint32Array(4)).join("-");
+    // 可见性复核可能重建组件。回执到达前，同一草稿在新组件中也只能按原样确认。
+    note.unconfirmed = true;
+    const saved = await props.request(`/posts/${props.postId}/comments`, {
+      method: "POST", body: { mediaId: props.photo.id, x: note.x, y: note.y, body, requestId: note.requestId },
+    });
+    // 即使复核期间组件被重建，也交由仍持有该草稿的作品和照片处理回执。
+    props.onChange({ postId: props.postId, mediaId: props.photo.id, session, draft: note, noteId: saved.id });
+  } catch (e) {
+    if (!alive || props.session !== session || draft.value !== note) return;
+    note.unconfirmed = !!e.transportFailure || e.status >= 500;
+    if (e.status === 409) note.conflict = e.message;
+    if (e.status === 404) emit("unavailable", props.postId);
+    else error.value = e.message;
+  } finally {
+    if (alive) saving.value = false;
+  }
+}
+async function remove(note) {
+  if (saving.value) return;
+  const change = { postId: props.postId, mediaId: props.photo.id, session: props.session };
+  saving.value = true;
+  error.value = "";
+  try {
+    await props.request("/comments/" + note.id, { method: "DELETE" });
+    props.onChange(change);
+    if (!alive || props.session !== change.session) return;
+    ++readVersion;
+    loading.value = false;
+    notes.value = notes.value.filter(n => n.id !== note.id);
+    if (viewState.value.selectedId === note.id) viewState.value.selectedId = null;
+    status.value = "留言已删除。";
+    await nextTick();
+    if (!document.activeElement || document.activeElement === document.body) pickButton.value?.focus();
+  } catch (e) {
+    if (e.status === 404) props.onChange(change);
+    else if (alive && props.session === change.session) error.value = e.message;
+  } finally {
+    if (alive) saving.value = false;
+  }
+}
+</script>
+
+<template>
+  <section class="photo-notes" aria-label="照片留言">
+    <header><h2 ref="heading" tabindex="-1">照片留言 <small v-if="photoCount > 1">{{ photoNumber }} / {{ photoCount }}</small></h2>
+      <button class="subtle" type="button" :disabled="checkingOrigin" @click="emit('close')"><ArrowLeft :size="15" /> {{ checkingOrigin ? "正在定位评论…" : returnToComment ? "返回评论" : "返回照片" }}</button>
+    </header>
+    <div class="photo-viewer">
+      <div class="note-stage">
+        <div v-show="!imageFailed" class="note-frame" :style="frameStyle">
+          <button ref="target" type="button" class="note-target" aria-label="选择照片上的留言位置"
+            aria-describedby="photo-note-instructions" :disabled="!ratio || imageFailed" @keydown="moveCursor"
+            @pointerdown="startPress" @pointermove="movePress" @pointerup="finishPress"
+            @pointerleave="abortPress" @pointercancel="abortPress" @contextmenu.prevent @click="clickPhoto">
+            <img :key="imageAttempt" ref="image" :src="src" :alt="title" draggable="false"
+              @load="imageLoaded"
+              @error="imageFailed = true; ratio = 0; picking = null" />
+          </button>
+          <template v-if="ratio && !imageFailed">
+            <template v-if="viewState.markersVisible">
+              <button v-for="group in markerGroups" :id="'photo-note-pin-' + markerNote(group).id" :key="group.x + '/' + group.y"
+                type="button" class="note-pin" :class="{ chosen: selectedGroup === group, 'pin-inactive': picking }"
+                :tabindex="picking ? -1 : 0" :style="position(group)"
+                :aria-label="group.notes.length > 1 ? '查看同一位置的 ' + group.notes.length + ' 条留言' : '阅读' + group.notes[0].author + '的留言：' + group.notes[0].body"
+                :aria-pressed="selectedGroup === group" @click="openMarker(group)">
+                {{ group.notes.length > 1 ? '×' + group.notes.length : group.notes[0].number }}
+              </button>
+            </template>
+            <span v-if="picking" class="note-cursor" :style="position(picking)" aria-hidden="true">+</span>
+            <span v-else-if="draft" class="note-pin pending" :style="position(draft)" aria-hidden="true"><MapPin :size="15" /></span>
+          </template>
+        </div>
+        <div v-if="imageFailed" class="image-recovery" role="alert">
+          <ImageOff :size="26" aria-hidden="true" />
+          <span>照片加载失败。</span>
+          <button type="button" @click="imageAttempt++">重新加载照片</button>
+        </div>
+      </div>
+      <div class="note-tools">
+        <button ref="pickButton" class="secondary" type="button" :disabled="saving || fixedDraft || !ratio || imageFailed"
+          @click="picking ? cancelPicking() : startPicking()">
+          <MapPin :size="16" />{{ picking ? "取消选点" : draft ? "重新选点" : "选点留言" }}
+        </button>
+        <div v-if="visibleNotes.length && !imageFailed" class="marker-bar">
+          <button class="marker-toggle" type="button" :aria-pressed="viewState.markersVisible" aria-label="显示照片标记"
+            :title="viewState.markersVisible ? '隐藏标记' : '显示标记'" @click="toggleMarkers">
+            <component :is="viewState.markersVisible ? Eye : EyeOff" :size="17" /><span>{{ viewState.markersVisible ? '隐藏标记' : '显示标记' }}</span>
+          </button>
+          <div v-if="!picking && !draft" class="note-pager">
+            <button type="button" aria-label="上一条照片留言" @click="stepNote(-1)" :disabled="visibleNotes.length === 1 && !!selectedNote"><ChevronLeft :size="18" /></button>
+            <span>{{ selectedNote ? '第 ' + (selectedIndex + 1) + ' / ' + visibleNotes.length + ' 条' : visibleNotes.length + ' 条留言' }}</span>
+            <button type="button" aria-label="下一条照片留言" @click="stepNote(1)" :disabled="visibleNotes.length === 1 && !!selectedNote"><ChevronRight :size="18" /></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p v-if="!imageFailed" id="photo-note-instructions" class="hint">{{ picking ? "点击照片选定位置，或用方向键移动，按回车确认、Esc 取消。" : "点击或长按照片留言，点击标记阅读。" }}</p>
+    <div v-if="selectedNote && !picking" class="selected-note">
+      <span class="note-number">{{ selectedNote.number }}</span>
+      <div class="selected-copy" aria-live="polite" aria-atomic="true"><strong>{{ selectedNote.author }}</strong><p>{{ selectedNote.body }}</p></div>
+      <button v-if="!draft" class="same-point" type="button" :disabled="saving || !ratio || imageFailed"
+        @click="compose({ x: selectedNote.x, y: selectedNote.y }, true)"><MapPin :size="15" />在此留言</button>
+      <div v-if="selectedGroup?.notes.length > 1" class="same-point-notes">
+        <span>同一位置 · {{ selectedGroup.notes.length }} 条</span>
+        <div class="same-point-members" role="toolbar" aria-label="切换同一位置的留言"
+          aria-description="用左右方向键切换，Home 和 End 可跳到首条和末条。" @keydown="moveAmongMembers">
+          <button v-for="member in selectedGroup.notes" :id="'photo-note-member-' + member.id" :key="member.id"
+            type="button" :aria-pressed="member.id === selectedNote.id" :tabindex="member.id === selectedNote.id ? 0 : -1"
+            :aria-label="'阅读 ' + member.number + ' 号留言，' + member.author" @click="readGroupMember(member)">#{{ member.number }}</button>
+        </div>
+      </div>
+    </div>
+    <p v-if="picking" class="hint" role="status">
+      横向 {{ Math.round(picking.x * 100) }}%，纵向 {{ Math.round(picking.y * 100) }}%。按住 Shift 可加快移动。
+    </p>
+    <form v-if="draft && !picking && (!imageFailed || fixedDraft)" class="note-compose" @submit.prevent="save">
+      <label>在选中位置留言<textarea ref="entry" v-model="draft.body" :readonly="saving || fixedDraft" @input="draft.requestId = null" rows="2" aria-describedby="note-length" /></label>
+      <p v-if="draft.unconfirmed && !saving" class="hint" role="status">发送结果待确认。重新确认会核对原留言。</p>
+      <p v-if="draft.conflict && !error" class="error" role="alert">{{ draft.conflict }}</p>
+      <div class="compose-actions"><small id="note-length" :class="{ error: draftLength > 500 }">{{ draftLength }} / 500 字</small>
+      <button class="secondary" type="button" :disabled="saving" @click="discardDraft">{{ fixedDraft ? "放弃这次留言" : "取消" }}</button>
+      <button v-if="!draft.conflict" class="primary" :disabled="saving || !draftLength || draftLength > 500">{{ saving ? "保存中…" : draft.unconfirmed ? "重新确认" : "保存留言" }}</button></div>
+    </form>
+    <p v-if="status" class="hint" role="status">{{ status }}</p>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="readError" class="error" role="alert">留言加载失败。{{ readError }} <button class="subtle" type="button" @click="load">重试</button></p>
+    <p v-if="loading" class="hint" role="status">正在加载留言…</p>
+    <p v-else-if="!notes.length && !readError" class="hint">这张照片还没有留言。</p>
+    <h3 v-if="notes.length" class="list-title">留言列表 <small>{{ notes.length }}</small></h3>
+    <div v-if="notes.length" class="note-filters" role="group" aria-label="筛选照片留言">
+      <label class="note-search"><Search :size="16" aria-hidden="true" /><input ref="searchInput" v-model="viewState.query" type="search"
+        aria-label="搜索作者或留言" aria-description="也可输入 #编号 精确查找" placeholder="#编号、作者或留言" /></label>
+      <button v-if="user" type="button" :aria-pressed="viewState.mine" class="mine-filter" @click="viewState.mine = !viewState.mine">只看我的</button>
+      <button type="button" class="sort-notes" @click="viewState.oldest = !viewState.oldest"><ArrowUpDown :size="15" aria-hidden="true" />
+        {{ viewState.oldest ? '最早在前' : '最新在前' }}</button>
+    </div>
+    <div v-if="notes.length && filtering" class="filter-result">
+      <span role="status">{{ visibleNotes.length ? '找到 ' + visibleNotes.length + ' 条留言' : '没有符合条件的留言' }}</span>
+      <button class="subtle" type="button" @click="clearFilters(); searchInput?.focus()">清除筛选</button>
+    </div>
+    <ul v-if="visibleNotes.length" aria-label="本张照片的留言">
+      <li v-for="note in visibleNotes" :key="note.id" :class="{ chosen: note.id === viewState.selectedId }">
+        <button :id="'photo-note-row-' + note.id" class="note-row" @click="locate(note.id)">
+          <span class="note-number">{{ note.number }}</span><span><strong>{{ note.author }}</strong>{{ note.body }}</span>
+        </button>
+        <button v-if="user && (user.id === note.user_id || user.role === 'ADMIN')" class="danger"
+          aria-label="删除照片留言" :aria-describedby="'photo-note-row-' + note.id" :disabled="saving" @click="remove(note)"><Trash2 :size="16" /></button>
+      </li>
+    </ul>
+  </section>
+</template>
+
+<style scoped>
+.photo-notes {
+  --ink: #1c302e;
+  --paper: #faf7f1;
+  --accent: #a6492e;
+  --muted: #616b63;
+  --line: #dcdad1;
+  container-type: inline-size;
+  color: var(--ink);
+}
+.photo-notes header, .photo-notes h2, .note-tools, .marker-bar, .note-pager,
+.note-filters, .filter-result, .compose-actions, .photo-notes li { display: flex; align-items: center; }
+.photo-notes header { justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 13px; }
+.photo-notes h2 {
+  align-items: baseline;
+  gap: 12px;
+  margin: 0;
+  font: 650 clamp(22px, 4.6cqi, 30px)/1.4 "Songti SC", "Noto Serif CJK SC", SimSun, serif;
+  letter-spacing: .04em;
+}
+.photo-notes h2 small { font: 500 12px/1.3 ui-monospace, monospace; letter-spacing: 0; color: var(--muted); }
+.photo-notes header .subtle {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 36px;
+  padding: 0 11px; color: var(--ink); border: 1px solid var(--line); border-radius: 20px;
+}
+.photo-notes :is(button, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.photo-viewer { overflow: hidden; border-radius: 15px; background: var(--ink); }
+.note-stage {
+  display: flex; align-items: center; justify-content: center; position: relative;
+  min-height: clamp(158px, 42cqi, 340px); background: #182422;
+}
+.note-frame {
+  position: relative; min-width: 0; max-width: 100%;
+  font: 650 13px/0 ui-monospace, monospace;
+  /* 给四角标记的半个编号、边框和焦点环留白，坐标仍相对于原图。 */
+  margin: 20px max(20px, calc((var(--pin-digits) + 1) * .5ch + 11px));
+}
+.image-recovery {
+  display: grid; justify-items: center; gap: 9px;
+  padding: 18px; color: #f7f4ea; font-size: .9rem;
+}
+.image-recovery button { min-height: 38px; padding: 0 14px; border: 1px solid #779086; border-radius: 7px; color: #fff; }
+.note-target {
+  display: block; width: 100%; padding: 0; border: 0; line-height: 0;
+  background: none; cursor: crosshair; user-select: none; -webkit-touch-callout: none;
+}
+.photo-notes .note-target:focus-visible { outline: 3px solid #ffcfad; outline-offset: -3px; }
+.note-target img { display: block; width: 100%; height: auto; }
+.note-pin, .note-cursor {
+  position: absolute; display: grid; place-items: center; transform: translate(-50%, -50%);
+  min-width: 28px; height: 28px; padding: 0 4px; border: 2px solid #fff9ee; border-radius: 30px;
+  background: var(--ink); color: white; box-shadow: 0 1px 5px #100e0bb3; font: 650 13px/1 ui-monospace, monospace;
+}
+.note-pin.chosen, .note-pin:focus-visible {
+  z-index: 1; background: var(--accent); outline: 2px solid var(--ink);
+  outline-offset: 0; box-shadow: 0 0 0 5px #fbe6c9b5;
+}
+.note-pin.pin-inactive, .note-pin.pending, .note-cursor { pointer-events: none; }
+.note-pin.pending { background: var(--accent); border-style: dashed; }
+.note-cursor { z-index: 2; background: #152421d9; font: 24px/1 system-ui; }
+.note-tools { flex-wrap: wrap; gap: 5px 8px; padding: 8px 10px; border-top: 1px solid #ffffff26; }
+.note-tools .secondary, .marker-toggle, .note-pager button, .same-point {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; white-space: nowrap;
+}
+.note-tools .secondary {
+  flex: none; padding: 0 14px; border: 0; border-radius: 8px;
+  background: #f7eee1; color: var(--ink); font-size: .9rem; font-weight: 650;
+}
+.note-tools .secondary svg { color: var(--accent); }
+.marker-bar { flex: 1; gap: 4px; }
+.marker-toggle, .note-pager button { background: transparent; border: 0; border-radius: 6px; color: #eeeae0; }
+.marker-toggle { padding: 0 8px; font-size: .85rem; }
+.note-pager { margin-left: auto; color: #e0e6de; }
+.note-pager span { text-align: center; font: 500 12px/1.25 system-ui; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.note-pager button { min-width: 36px; padding: 0; }
+.note-tools button:focus-visible { outline-color: #ffcfad; }
+.hint, .error { margin: 10px 0; font-size: .86rem; line-height: 1.55; }
+.hint { color: var(--muted); }
+.error { color: #a4342b; }
+.selected-note, .note-compose {
+  margin: 15px 0; padding: 16px; border: 1px solid #e0cdb8; border-radius: 12px; background: var(--paper);
+}
+.selected-note {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 5px 12px;
+  border-left: 3px solid var(--accent); background: #fbf2e8;
+}
+.note-number {
+  display: inline-grid; place-items: center; flex-shrink: 0; min-width: 26px; height: 26px; padding: 0 4px;
+  border: 1px solid #d3d7cc; border-radius: 30px; background: #f6f6ef; color: var(--ink);
+  font: 650 12px/1 ui-monospace, monospace;
+}
+.chosen .note-number, .selected-note .note-number { background: var(--accent); color: white; border-color: var(--accent); }
+.selected-copy { overflow-wrap: anywhere; }
+.selected-copy strong, .note-row strong { font-weight: 650; font-size: .85rem; }
+.selected-copy p {
+  margin: 5px 0 0; font: 500 1.07rem/1.65 "Songti SC", "Noto Serif CJK SC", SimSun, serif;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.same-point { min-height: 34px; padding: 0 9px; border: 1px solid #d6b49b; border-radius: 7px; background: transparent; color: #864127; font-size: .82rem; }
+.same-point-notes { grid-column: 1 / -1; min-width: 0; margin-top: 6px; padding-top: 9px; border-top: 1px solid #e4d4c2; }
+.same-point-notes > span { color: var(--muted); font-size: .82rem; }
+.same-point-members { display: flex; gap: 6px; padding: 5px 4px; overflow-x: auto; }
+.same-point-members button {
+  flex: none; min-width: 38px; min-height: 36px; padding: 0 9px; border-radius: 7px; border: 1px solid #d6b49b;
+  color: #783c24; background: #fffaf4; font: 650 .83rem/1 ui-monospace, monospace;
+}
+.same-point-members button[aria-pressed="true"] { background: var(--accent); color: white; border-color: var(--accent); }
+.note-compose label { display: grid; gap: 8px; font-weight: 650; font-size: .95rem; }
+.note-compose textarea {
+  width: 100%; min-height: 5em; padding: 10px 12px; border: 1px solid #c9c9b9;
+  border-radius: 8px; background: #fffdfa; font-family: inherit; font-size: 1rem; font-weight: 400; line-height: 1.55;
+}
+.compose-actions { flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 10px; }
+.compose-actions small { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.compose-actions small.error { color: #a4342b; }
+.compose-actions button { min-height: 38px; padding: 0 12px; border-radius: 7px; }
+.compose-actions .primary { border-color: var(--accent); color: #fff; background: var(--accent); }
+.list-title { display: flex; align-items: baseline; gap: 9px; margin: 21px 0 10px; font-size: 1.05rem; font-weight: 650; }
+.list-title small { font: 500 12px/1 system-ui; font-variant-numeric: tabular-nums; color: var(--muted); }
+.note-filters { flex-wrap: wrap; gap: 6px; }
+.note-search {
+  display: flex; align-items: center; gap: 7px; flex: 1 1 10rem; min-width: 0; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: #fffdfa; color: var(--muted);
+}
+.note-search svg { flex-shrink: 0; }
+.note-search input { flex: 1; min-width: 0; width: 100%; min-height: 38px; padding: 0; border: 0; background: transparent; color: var(--ink); box-shadow: none; }
+.note-search:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.note-filters button { display: inline-flex; align-items: center; gap: 4px; min-height: 38px; padding: 0 10px; border-radius: 8px; color: var(--ink); font-size: .85rem; }
+.mine-filter { border: 1px solid var(--line); background: transparent; }
+.mine-filter[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
+.sort-notes { border: 1px solid transparent; background: #edeee6; }
+.filter-result { justify-content: space-between; gap: 8px; margin-top: 6px; color: var(--muted); font-size: .85rem; }
+.filter-result button { min-height: 32px; padding: 0 4px; color: var(--accent); }
+.photo-notes ul { padding: 0; margin: 12px 0 0; list-style: none; }
+.photo-notes li { gap: 8px; padding: 3px 6px; border-top: 1px solid var(--line); }
+.photo-notes li.chosen { border-radius: 6px; background: #f7eee3; }
+.note-row { flex: 1; min-width: 0; display: flex; align-items: flex-start; justify-content: flex-start; gap: 12px; padding: 9px 5px; border-radius: 6px; background: transparent; color: var(--ink); text-align: left; }
+.note-row span:last-child { line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-row strong { display: block; margin-bottom: 2px; }
+.photo-notes li .danger { flex: none; min-width: 40px; min-height: 40px; border-radius: 7px; color: var(--accent); }
+@media (hover: hover) {
+  .marker-bar button:enabled:hover { background: #ffffff17; }
+  .note-row:hover { background: #1c302e08; }
+  .same-point:enabled:hover { background: #f3e2d2; }
+}
+@container (max-width: 430px) {
+  .note-search { flex-basis: 100%; }
+  .marker-toggle span { display: none; }
+  .marker-toggle { min-width: 38px; }
+  .note-tools { padding: 6px 8px; gap: 4px; }
+  .note-tools .secondary { padding: 0 10px; }
+  .note-pager button { min-width: 32px; }
+  .selected-note { grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; padding: 12px; }
+  .same-point { grid-column: 2; justify-self: start; }
+}
+</style>

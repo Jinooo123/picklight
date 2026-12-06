@@ -375,7 +375,13 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
   const config = JSON.parse(
     readFileSync(new URL("../miniprogram/app.json", import.meta.url), "utf8"),
   );
-  assert.equal(config.pages.length, 5);
+  for (const route of [
+    "pages/home/home", "pages/editor/editor", "pages/me/me",
+    "pages/auth/auth", "pages/detail/detail", "pages/topic/topic",
+    "pages/topic-editor/topic-editor",
+  ]) {
+    assert.ok(config.pages.includes(route), "小程序缺少页面 " + route);
+  }
   for (const route of config.pages) {
     const js = readFileSync(
       new URL("../miniprogram/" + route + ".js", import.meta.url),
