@@ -15,8 +15,11 @@ Page({
     this.hidden = false;
     const token = wx.getStorageSync("moment-token") || "";
     const user = token ? wx.getStorageSync("moment-user") || null : null;
-    if (token !== this.sessionToken || user?.id !== this.data.user?.id)
+    if (token !== this.sessionToken || user?.id !== this.data.user?.id) {
+      this.windowPage = 1;
+      this.scrollTop = 0;
       this.setData({ items: [], total: 0, page: 0, loading: false, error: "", ...closedPasswordForm, changingPassword: false });
+    }
     this.sessionToken = token;
     this.setData({ user });
     if (user) return this.load();
@@ -36,27 +39,45 @@ Page({
     if (this.hidden || !token || token !== this.sessionToken) return;
     const version = (this.readVersion || 0) + 1;
     this.readVersion = version;
-    this.setData({ ...(!more && { items: [], total: 0, page: 0 }), loading: true, error: "" });
+    this.setData({ loading: true, error: "" });
+    const lastPage = more ? this.data.page + 1 : (this.windowPage || 1);
+    const scrollTop = this.scrollTop || 0;
+    const items = new Map(more ? this.data.items.map(item => [item.id, item]) : []);
+    let total = 0;
+    let page = more ? lastPage : 1;
     try {
-      const p = more ? this.data.page + 1 : 1;
-      const b = await a.request("/me/posts?page=" + p);
-      if (this.readVersion !== version || wx.getStorageSync("moment-token") !== token) return;
-      this.setData({
-        items: more
-          ? this.data.items.concat(b.items.map(a.post))
-          : b.items.map(a.post),
-        total: b.total,
-        page: p,
-        loading: false,
-        error: "",
+      while (true) {
+        const batch = await a.request("/me/posts?page=" + page);
+        if (this.readVersion !== version || wx.getStorageSync("moment-token") !== token) return;
+        total = batch.total;
+        for (const post of batch.items) items.set(post.id, a.post(post));
+        if (page >= lastPage || !batch.items.length || items.size >= total) break;
+        page++;
+      }
+      this.windowPage = page;
+      this.setData({ items: [...items.values()], total, page, loading: false, error: "" }, () => {
+        if (!more && scrollTop && !this.hidden && this.readVersion === version) {
+          wx.pageScrollTo({ scrollTop, duration: 0 });
+        }
       });
     } catch (e) {
-      if (this.readVersion === version && wx.getStorageSync("moment-token") === token)
+      if (this.readVersion === version && wx.getStorageSync("moment-token") === token) {
+        this.failedMore = more;
         this.setData({ loading: false, error: e.message });
+      }
     }
   },
   retry() {
-    return this.load(this.data.page > 0);
+    return this.load(this.failedMore);
+  },
+  onPageScroll(e) {
+    if (!this.hidden && !this.data.loading) this.scrollTop = e.scrollTop;
+  },
+  detail(e) {
+    const item = this.data.items.find(post => post.id === Number(e.currentTarget.dataset.id));
+    if (!item) return;
+    if (item.status === "HIDDEN") return a.report(new Error("作品已下架，详情暂不可查看"));
+    wx.navigateTo({ url: "/pages/detail/detail?id=" + item.id });
   },
   onReachBottom() {
     if (!this.data.loading && !this.data.error && this.data.items.length < this.data.total) return this.load(true);
@@ -124,7 +145,8 @@ Page({
       await a.request("/me/password", "PUT", { oldPassword, password });
       if (!a.clearSession(token)) return;
       this.onShow();
-      wx.showToast({ title: "请重新登录", icon: "none" });
+      wx.showToast({ title: "请用新密码重新登录", icon: "none" });
+      a.login();
     } catch (e) {
       if (wx.getStorageSync("moment-token") === token && this.data.passwordOpen) a.report(e);
     } finally {

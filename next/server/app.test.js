@@ -531,8 +531,10 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
   const { readFileSync } = await import("node:fs");
   const vm = await import("node:vm");
   let navigation, back = 0, writes = 0, loseReply = false, failRead = false;
+  const storage = new Map([["moment-user", author.user], ["moment-token", author.token]]);
   const wx = {
-    getStorageSync: key => key === "moment-user" ? author.user : author.token,
+    getStorageSync: key => structuredClone(storage.get(key)),
+    setStorageSync: (key, value) => storage.set(key, structuredClone(value)),
     navigateTo: options => { navigation = options.url; },
     navigateBack: () => { back++; },
     setNavigationBarTitle() {},
@@ -557,9 +559,12 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
   const currentPages = [];
   const app = { globalData: {} };
   const runtime = { wx, getCurrentPages: () => currentPages, getApp: () => app };
+  const drafts = { exports: {} };
+  const draftsSource = readFileSync(new URL("../miniprogram/drafts.js", import.meta.url), "utf8");
+  vm.runInNewContext(draftsSource, { ...runtime, module: drafts });
   const editor = { exports: {} };
   const editorSource = readFileSync(new URL("../miniprogram/pages/editor/form.js", import.meta.url), "utf8");
-  vm.runInNewContext(editorSource, { ...runtime, module: editor, require: () => api });
+  vm.runInNewContext(editorSource, { ...runtime, module: editor, require: name => name === "../../drafts" ? drafts.exports : api });
   function openPage(name, options = {}) {
     let page;
     const source = readFileSync(new URL(`../miniprogram/pages/${name}/${name}.js`, import.meta.url), "utf8");
@@ -600,7 +605,15 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
   await Promise.all([entry.save(), entry.save()]);
   assert.equal(writes, 1);
   assert.match(entry.data.error, /超时/);
-  await entry.save();
+  const saved = drafts.exports.list(author.user.id)[0];
+  entry.onUnload();
+  currentPages.pop();
+  const resumed = openPage("topic-editor", { topicId: topic.id });
+  await resumed.onShow();
+  resumed.onRouteDone();
+  await resumed.restore({ currentTarget: { dataset: { key: saved.key } } });
+  await resumed.save();
+  assert.equal(drafts.exports.list(author.user.id).length, 0);
   assert.equal(back, 2);
   failRead = true;
   await page.onShow();

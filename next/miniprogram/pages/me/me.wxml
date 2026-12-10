@@ -20,7 +20,7 @@
     </view>
     <view class="notice" wx:if="{{loading}}">正在加载我的回忆…</view>
     <view class="error" wx:if="{{error}}" bindtap="retry">{{error}} · 点击重试</view>
-    <view class="card" wx:for="{{items}}" wx:key="id">
+    <view class="card" wx:for="{{items}}" wx:key="id" bindtap="detail" data-id="{{item.id}}">
       <view wx:if="{{item.sealed}}" class="sealed-card">
         <view class="card-title">时光胶囊</view>
         <view class="small">{{item.unlockLabel}} 开启</view>
@@ -34,8 +34,8 @@
         <text>{{item.status==='HIDDEN'?'已下架':'已发布'}}</text>
       </view>
       <view class="row">
-        <button wx:if="{{!item.sealed && item.status==='PUBLISHED'}}" class="secondary" bindtap="edit" data-id="{{item.id}}">编辑</button>
-        <button class="danger" bindtap="remove" data-id="{{item.id}}">删除</button>
+        <button wx:if="{{!item.sealed && item.status==='PUBLISHED'}}" class="secondary" catchtap="edit" data-id="{{item.id}}">编辑</button>
+        <button class="danger" catchtap="remove" data-id="{{item.id}}">删除</button>
       </view>
     </view>
     <view class="empty" wx:if="{{page && !items.length && !loading && !error}}">还没有记录，今天就开始吧。</view>

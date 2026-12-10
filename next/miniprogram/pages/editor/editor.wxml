@@ -4,7 +4,16 @@
 </view>
 <view wx:else class="page">
   <view class="eyebrow" wx:if="{{!topicForm}}">CAPTURE THE ORDINARY</view>
-  <view class="heading">{{topicForm ? '添加回忆' : '今天，想留下什么？'}}</view>
+  <view class="heading">{{topicForm ? '添加回忆' : (id ? '编辑这个片刻' : '今天，想留下什么？')}}</view>
+  <button class="secondary" bindtap="toggleBox" disabled="{{busy || uploading || published}}">本机草稿箱（{{drafts.length}}）</button>
+  <view wx:if="{{boxOpen}}" class="card">
+    <view wx:if="{{!drafts.length}}" class="notice">写下内容后会自动保存到当前账号。</view>
+    <view wx:for="{{drafts}}" wx:key="key" class="row">
+      <button class="secondary" bindtap="restore" data-key="{{item.key}}" disabled="{{busy || uploading}}">{{item.label}}</button>
+      <button size="mini" class="danger" bindtap="deleteDraft" data-key="{{item.key}}" disabled="{{busy || uploading}}">删除</button>
+    </view>
+    <button bindtap="newDraft" disabled="{{busy || uploading}}">写另一篇</button>
+  </view>
   <view class="field">
     <view class="label">给片刻起个名字</view>
     <input value="{{title}}" data-key="title" bindinput="input" maxlength="60" disabled="{{busy}}" placeholder="{{topicForm ? '选填，默认使用话题名称' : '下课以后，去看一场日落'}}" />
@@ -15,10 +24,12 @@
   </view>
   <button class="secondary" bindtap="choose" loading="{{uploading}}" disabled="{{busy || uploading || media.length >= 9}}">添加图片 / 视频</button>
   <view class="notice">JPEG、PNG ≤10MB，MP4 ≤30MB；最多9张图片或1段视频。</view>
-  <view wx:for="{{media}}" wx:key="id">
-    <image wx:if="{{item.type === 'image'}}" class="cover" src="{{item.url}}" mode="aspectFit" />
+  <view wx:for="{{media}}" wx:key="previewKey">
+    <view wx:if="{{item.status==='missing'}}" class="error">附件已失效，请移除后重新选择图片或视频</view>
+    <image wx:elif="{{item.type === 'image'}}" class="cover" src="{{item.url}}" mode="aspectFit" />
     <video wx:else class="cover" src="{{item.url}}" controls />
-    <button class="secondary" bindtap="remove" data-index="{{index}}" disabled="{{busy}}">移除</button>
+    <view wx:if="{{item.status==='failed'}}" class="notice">上传失败，发布时会重试</view>
+    <button class="secondary" bindtap="remove" data-index="{{index}}" disabled="{{busy || uploading}}">移除</button>
   </view>
   <view class="field">
     <view class="label">标签</view>
