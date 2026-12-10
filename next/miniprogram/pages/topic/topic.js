@@ -4,19 +4,29 @@ Page({
   data: { topic: null, items: [], nextCursor: null, loading: true, error: "" },
   onLoad(options) {
     this.topicId = Number(options.id);
+    this.readVersion = 0;
   },
   onShow() {
+    this.opening = false;
     return this.load(false);
   },
+  onHide() {
+    this.readVersion++;
+    this.setData({ topic: null, items: [], nextCursor: null, loading: true, error: "" });
+  },
+  onUnload() {
+    this.readVersion++;
+  },
   async load(more) {
-    if (more && (this.data.loading || !this.data.nextCursor)) return;
-    const version = this.version = (this.version || 0) + 1;
     const cursor = more ? this.data.nextCursor : null;
-    this.setData({ loading: true, error: "" });
+    if (more && (this.data.loading || !cursor)) return;
+    const version = ++this.readVersion;
+    this.setData({ ...(!more && { topic: null, items: [], nextCursor: null }), loading: true, error: "" });
     try {
+      if (!Number.isSafeInteger(this.topicId) || this.topicId < 1) throw Error("话题不存在");
       const path = "/topics/" + this.topicId + "/posts";
-      const result = await api.request(path + (cursor ? "?before=" + cursor : ""));
-      if (this.version !== version) return;
+      const result = await api.request(path + (cursor ? "?before=" + encodeURIComponent(cursor) : ""));
+      if (version !== this.readVersion) return;
       const posts = result.items.map(api.post);
       this.setData({
         topic: result.topic,
@@ -24,12 +34,11 @@ Page({
         nextCursor: result.nextCursor,
       });
     } catch (e) {
-      if (this.version === version) {
-        this.retryMore = more;
-        this.setData({ error: e.message });
-      }
+      if (version !== this.readVersion) return;
+      this.retryMore = more;
+      this.setData({ error: e.message });
     } finally {
-      if (this.version === version) this.setData({ loading: false });
+      if (version === this.readVersion) this.setData({ loading: false });
     }
   },
   retry() {
@@ -42,8 +51,11 @@ Page({
     try { await this.load(false); } finally { wx.stopPullDownRefresh(); }
   },
   add() {
-    if (api.login() && this.data.topic) {
-      wx.navigateTo({ url: "/pages/topic-form/topic-form?id=" + this.topicId });
-    }
+    if (!this.data.topic || this.opening) return;
+    this.opening = true;
+    wx.navigateTo({ url: "/pages/topic-editor/topic-editor?topicId=" + this.topicId, fail: () => {
+      this.opening = false;
+      api.report(Error("打开失败，请重试"));
+    } });
   },
 });

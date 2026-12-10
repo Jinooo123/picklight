@@ -375,8 +375,9 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
   const config = JSON.parse(
     readFileSync(new URL("../miniprogram/app.json", import.meta.url), "utf8"),
   );
-  for (const route of ["home", "editor", "me", "auth", "detail", "topics", "topic", "topic-form"]) {
-    assert.ok(config.pages.includes(`pages/${route}/${route}`));
+  for (const name of ["home", "editor", "me", "auth", "detail", "topics", "topic", "topic-form", "topic-editor"]) {
+    const route = `pages/${name}/${name}`;
+    assert.ok(config.pages.includes(route), "小程序缺少页面 " + route);
   }
   for (const route of config.pages) {
     const js = readFileSync(
@@ -535,6 +536,8 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
     navigateTo: options => { navigation = options.url; },
     navigateBack: () => { back++; },
     setNavigationBarTitle() {},
+    getRandomValues: ({ length }) => ({ randomValues: crypto.getRandomValues(new Uint8Array(length)).buffer }),
+    showToast() {},
   };
   const api = {
     login: () => true,
@@ -551,18 +554,26 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
       return result.data;
     },
   };
-  let currentPages = [];
+  const currentPages = [];
+  const app = { globalData: {} };
+  const runtime = { wx, getCurrentPages: () => currentPages, getApp: () => app };
+  const editor = { exports: {} };
+  const editorSource = readFileSync(new URL("../miniprogram/pages/editor/form.js", import.meta.url), "utf8");
+  vm.runInNewContext(editorSource, { ...runtime, module: editor, require: () => api });
   function openPage(name, options = {}) {
     let page;
     const source = readFileSync(new URL(`../miniprogram/pages/${name}/${name}.js`, import.meta.url), "utf8");
     vm.runInNewContext(source, {
-      Page: p => { page = p; }, require: () => api, wx, getCurrentPages: () => currentPages,
+      ...runtime, Page: p => { page = p; },
+      require: name => name === "../editor/form" ? editor.exports : api,
     });
+    page.route = `pages/${name}/${name}`;
     page.setData = values => Object.assign(page.data, values);
     currentPages.push(page);
     page.onLoad?.(options);
     return page;
   }
+  const initialTopicCount = (await req("/topics")).data.length;
   const form = openPage("topic-form");
   form.setData({ title: "校园运动会" });
   await form.submit();
@@ -572,21 +583,24 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
   assert.equal(back, 1);
   const list = openPage("topics");
   await list.onShow();
-  assert.equal(list.data.topics.length, 1);
-  const topic = list.data.topics[0];
+  assert.equal(list.data.topics.length, initialTopicCount + 1);
+  const topic = list.data.topics.find(item => item.title === "校园运动会");
+  assert.ok(topic);
   const page = openPage("topic", { id: topic.id });
   await page.onShow();
   assert.equal(page.data.items.length, 0);
   page.add();
-  assert.ok(navigation.startsWith("/pages/topic-form/topic-form?id=" + topic.id));
-  const entry = openPage("topic-form", { id: topic.id });
+  assert.equal(navigation, "/pages/topic-editor/topic-editor?topicId=" + topic.id);
+  const entry = openPage("topic-editor", { topicId: topic.id });
+  await entry.onShow();
+  entry.onRouteDone();
   assert.equal(entry.data.topicTitle, topic.title);
   entry.setData({ body: "最后一棒冲线" });
   loseReply = true;
-  await Promise.all([entry.submit(), entry.submit()]);
+  await Promise.all([entry.save(), entry.save()]);
   assert.equal(writes, 1);
   assert.match(entry.data.error, /超时/);
-  await entry.submit();
+  await entry.save();
   assert.equal(back, 2);
   failRead = true;
   await page.onShow();

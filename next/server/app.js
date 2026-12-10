@@ -14,6 +14,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const now = () => new Date().toISOString();
+const isSealed = post => post.unlock_at != null && post.unlock_at > now();
+const publicPostSQL = "p.status='PUBLISHED' AND u.status='ACTIVE'";
+const openedPostSQL = "(p.unlock_at IS NULL OR p.unlock_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
 const hash = (p) => {
   const salt = randomBytes(16).toString("hex");
   return salt + ":" + scryptSync(p, salt, 64).toString("hex");
@@ -23,6 +26,27 @@ const verify = (p, h) => {
   return timingSafeEqual(scryptSync(p, s, 64), Buffer.from(v, "hex"));
 };
 const digest = (t) => createHash("sha256").update(t).digest("hex");
+const validRequestId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id);
+function isoMediaFormat(buffer) {
+  if (buffer.length < 16 || buffer.toString("latin1", 4, 8) !== "ftyp") return;
+  let size = buffer.readUInt32BE(0) || buffer.length;
+  let firstBrand = 8;
+  if (size === 1) {
+    if (buffer.length < 24) return;
+    size = Number(buffer.readBigUInt64BE(8));
+    firstBrand = 16;
+  }
+  if (size < firstBrand + 8 || size > buffer.length || size % 4 !== 0) return;
+  let mp4 = false;
+  for (let offset = firstBrand; offset < size; offset += 4) {
+    if (offset === firstBrand + 4) continue; // minor_version 不是兼容品牌。
+    const brand = buffer.toString("latin1", offset, offset + 4);
+    if (/^(he[iv][cmsx]|mif[12]|msf1|avif|avis|miaf)$/.test(brand))
+      return "image";
+    if (/^(mp4[12]|isom|iso[2-9]|avc1|M4V )$/.test(brand)) mp4 = true;
+  }
+  if (mp4) return "mp4";
+}
 export function createApp({
   directory = path.join(root, "data"),
   seed = false,
@@ -31,17 +55,27 @@ export function createApp({
   const uploads = path.join(directory, "uploads");
   mkdirSync(uploads, { recursive: true });
   const db = new DatabaseSync(path.join(directory, "moment.sqlite"));
+  db.exec("PRAGMA busy_timeout=5000");
   db.exec(readFileSync(path.join(root, "server/schema.sql"), "utf8"));
   const one = (q, ...p) => db.prepare(q).get(...p),
     all = (q, ...p) => db.prepare(q).all(...p),
     run = (q, ...p) => db.prepare(q).run(...p);
-  if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id")) {
-    db.exec("ALTER TABLE topics ADD COLUMN creator_id INTEGER REFERENCES users(id)");
-  }
+  transaction("BEGIN IMMEDIATE", () => {
+    if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id"))
+      db.exec("ALTER TABLE topics ADD COLUMN creator_id INTEGER REFERENCES users(id)");
+    if (!all("PRAGMA table_info(posts)").some(column => column.name === "unlock_at"))
+      db.exec("ALTER TABLE posts ADD COLUMN unlock_at TEXT");
+    if (!all("PRAGMA table_info(post_requests)").some(column => column.name === "revision")) {
+      // 旧协议仅支持原样确认，没有记录可安全覆盖详情编辑的修订号。
+      db.exec("ALTER TABLE post_requests ADD COLUMN revision INTEGER");
+    }
+  });
   const app = express();
   app.use(express.json({ limit: "256kb" }));
   app.use((req, res, next) => {
     res.set("X-Content-Type-Options", "nosniff");
+    if (req.path.startsWith("/api/") || req.path.startsWith("/uploads/"))
+      res.set("Cache-Control", "private, no-store");
     next();
   });
   const fail = (status, message) => {
@@ -128,21 +162,31 @@ export function createApp({
   }
   function visible(id) {
     const p = one(
-      "SELECT p.* FROM posts p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.status='PUBLISHED' AND u.status='ACTIVE'",
+      `SELECT p.* FROM posts p JOIN users u ON u.id=p.user_id WHERE p.id=? AND ${publicPostSQL}`,
       id,
     );
     if (!p) fail(404, "内容不存在或已下架");
     return p;
   }
+  function readablePost(id) {
+    const post = visible(id);
+    if (isSealed(post)) fail(404, "时光胶囊尚未开启");
+    return post;
+  }
   function mapped(p, viewer) {
     const a = one("SELECT nickname FROM users WHERE id=?", p.user_id);
+    const { id, user_id, topic_id, status, created_at, updated_at, unlock_at: unlockAt } = p;
+    const card = { id, user_id, topic_id, status, created_at, updated_at, author: a.nickname, unlockAt, sealed: isSealed(p) };
+    if (card.sealed)
+      return { ...card, title: "", body: "", tags: [], media: [], average: 0, ratingCount: 0, commentCount: 0, myScore: 0 };
     const r = one(
-      "SELECT coalesce(round(avg(score),1),0) average,count(*) count FROM ratings WHERE post_id=?",
+      "SELECT coalesce(round(avg(score),1),0) average,count(*) count FROM visible_ratings WHERE post_id=?",
       p.id,
     );
     return {
-      ...p,
-      author: a.nickname,
+      ...card,
+      title: p.title,
+      body: p.body,
       tags: JSON.parse(p.tags),
       media: all(
         "SELECT id,url,type FROM media WHERE post_id=? ORDER BY id",
@@ -151,12 +195,12 @@ export function createApp({
       average: r.average,
       ratingCount: r.count,
       commentCount: one(
-        "SELECT count(*) n FROM comments WHERE post_id=? AND status='ACTIVE'",
+        "SELECT count(*) n FROM visible_comments WHERE post_id=?",
         p.id,
       ).n,
       myScore: viewer
         ? one(
-            "SELECT score FROM ratings WHERE post_id=? AND user_id=?",
+            "SELECT score FROM visible_ratings WHERE post_id=? AND user_id=?",
             p.id,
             viewer,
           )?.score || 0
@@ -182,9 +226,7 @@ export function createApp({
       params = [];
     if (!isAdmin) {
       where.push(
-        mine
-          ? "p.status!='DELETED'"
-          : "p.status='PUBLISHED' AND u.status='ACTIVE'",
+        mine ? "p.status!='DELETED'" : publicPostSQL,
       );
     }
     if (mine) {
@@ -200,15 +242,17 @@ export function createApp({
     }
     if (req.query.q) {
       where.push(
-        "(p.title LIKE ? OR p.body LIKE ? OR u.nickname LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?))",
+        `(u.nickname LIKE ? OR (${openedPostSQL} AND (p.title LIKE ? OR p.body LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?))))`,
       );
       params.push(...Array(4).fill("%" + req.query.q + "%"));
     }
     if (req.query.tag) {
       const tags = [].concat(req.query.tag).filter(Boolean);
       // A post matches when every requested tag is present in its stored tags.
-      where.push("NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT value FROM json_each(p.tags))");
-      params.push(JSON.stringify(tags));
+      if (tags.length) {
+        where.push(openedPostSQL, "NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT value FROM json_each(p.tags))");
+        params.push(JSON.stringify(tags));
+      }
     }
     if (req.query.topic) {
       where.push("p.topic_id=?");
@@ -239,9 +283,9 @@ export function createApp({
     const orders = {
       latest: "p.created_at DESC,p.id DESC",
       rating:
-        "(SELECT coalesce(avg(score),0) FROM ratings WHERE post_id=p.id) DESC,p.created_at DESC,p.id DESC",
+        `CASE WHEN ${openedPostSQL} THEN (SELECT coalesce(avg(score),0) FROM visible_ratings WHERE post_id=p.id) ELSE 0 END DESC,p.created_at DESC,p.id DESC`,
       comments:
-        "(SELECT count(*) FROM comments WHERE post_id=p.id AND status='ACTIVE') DESC,p.created_at DESC,p.id DESC",
+        `CASE WHEN ${openedPostSQL} THEN (SELECT count(*) FROM visible_comments WHERE post_id=p.id) ELSE 0 END DESC,p.created_at DESC,p.id DESC`,
     };
     const sort = String(req.query.sort || "latest");
     if (!Object.hasOwn(orders, sort)) fail(400, "排序方式错误");
@@ -348,7 +392,7 @@ export function createApp({
     ok(res, listing(req, false, true)),
   );
   const publicTopicPosts = `FROM posts p JOIN users u ON u.id=p.user_id
-    WHERE p.status='PUBLISHED' AND u.status='ACTIVE'`;
+    WHERE ${publicPostSQL}`;
   const topicSelect = `SELECT t.*, creator.nickname AS creatorName,
     (SELECT count(*) ${publicTopicPosts} AND p.topic_id=t.id) AS postCount
     FROM topics t LEFT JOIN users creator ON creator.id=t.creator_id`;
@@ -390,7 +434,7 @@ export function createApp({
     ok(
       res,
       all(
-        "SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE p.status='PUBLISHED' AND u.status='ACTIVE' GROUP BY j.value ORDER BY count DESC LIMIT 20",
+        `SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE ${publicPostSQL} AND ${openedPostSQL} GROUP BY j.value ORDER BY count DESC LIMIT 20`,
       ),
     ),
   );
@@ -405,7 +449,21 @@ export function createApp({
       digest(token),
       now(),
     );
-    ok(res, mapped(visible(req.params.id), viewer?.id));
+    const detail = transaction("BEGIN", () => {
+      const post = mapped(visible(req.params.id), viewer?.id);
+      const photos = post.media.filter(item => item.type === "image");
+      if (photos.length) {
+        const counts = all(
+          `SELECT a.media_id, count(*) AS total FROM visible_comments c
+           JOIN comment_photo_anchors a ON a.comment_id=c.id
+           WHERE c.post_id=? GROUP BY a.media_id`, post.id,
+        );
+        const byMedia = new Map(counts.map(row => [row.media_id, row.total]));
+        for (const photo of photos) photo.noteCount = byMedia.get(photo.id) ?? 0;
+      }
+      return post;
+    });
+    ok(res, detail);
   });
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -425,10 +483,13 @@ export function createApp({
     } else if (b[0] === 255 && b[1] === 216 && b[2] === 255) {
       ext = "jpg";
       type = "image";
-    } else if (b.length > 12 && b.toString("ascii", 4, 8) === "ftyp") {
-      ext = "mp4";
+    } else {
+      const format = isoMediaFormat(b);
+      if (format === "image") fail(400, "暂不支持 HEIC、HEIF 或 AVIF 照片，请转为 JPEG 或 PNG 后再上传");
+      if (format !== "mp4") fail(400, "仅支持 JPEG、PNG 图片和 MP4 视频");
+      ext = format;
       type = "video";
-    } else fail(400, "仅支持 JPEG、PNG 图片和 MP4 视频");
+    }
     if (type === "image" && b.length > 10 * 1024 * 1024)
       fail(400, "图片不能超过 10MB");
     const name = randomBytes(16).toString("hex") + "." + ext;
@@ -446,12 +507,12 @@ export function createApp({
   });
   app.get("/uploads/:name", (req, res) => {
     const m = one(
-      "SELECT m.*,p.status post_status,u.status user_status FROM media m LEFT JOIN posts p ON p.id=m.post_id LEFT JOIN users u ON u.id=p.user_id WHERE m.url=?",
+      "SELECT m.*,p.status post_status,p.unlock_at,u.status user_status FROM media m LEFT JOIN posts p ON p.id=m.post_id LEFT JOIN users u ON u.id=p.user_id WHERE m.url=?",
       "/uploads/" + req.params.name,
     );
     if (!m) fail(404, "文件不存在");
     if (m.post_id) {
-      if (m.post_status !== "PUBLISHED" || m.user_status !== "ACTIVE")
+      if (m.post_status !== "PUBLISHED" || m.user_status !== "ACTIVE" || isSealed(m))
         fail(404, "文件不可见");
     } else {
       const t = String(req.query.token || "");
@@ -464,8 +525,26 @@ export function createApp({
     }
     res.sendFile(path.join(uploads, req.params.name));
   });
-  function save(req, id, originalTopic, receipt) {
-    const b = req.body,
+  function unlockTime(value, previous = null) {
+    if (value === undefined) return previous;
+    if (value === null) return null;
+    const isoWithZone = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+    const match = typeof value === "string" && isoWithZone.exec(value);
+    if (!match) fail(400, "请填写带时区的有效开启时间");
+    const time = Date.parse(value);
+    // Date.parse 会把 2 月 30 日滚动到 3 月，按输入的日期单独校验。
+    if (!Number.isFinite(time) || new Date(match[1]).toISOString().slice(0, 10) !== match[1])
+      fail(400, "请填写带时区的有效开启时间");
+    const iso = new Date(time).toISOString();
+    if (iso.length !== 24 || (iso !== previous && time <= Date.now())) fail(400, "开启时间必须晚于当前时间");
+    return iso;
+  }
+  function save(req, existing) {
+    let id = existing?.id;
+    if (existing && existing.user_id !== req.user.id) fail(403, "只能编辑自己的内容");
+    if (existing && isSealed(existing)) fail(409, "时光胶囊开启后才能编辑");
+    const unlockAt = unlockTime(req.body?.unlockAt, existing?.unlock_at);
+    const b = req.body ?? {},
       title = text(b.title, 60),
       body = b.body ? text(b.body, 2000) : "";
     if (!Array.isArray(b.tags) || b.tags.length > 5) fail(400, "最多 5 个标签");
@@ -487,70 +566,98 @@ export function createApp({
     });
     if (files.some((x) => x.type === "video") && files.length !== 1)
       fail(400, "视频不能与其他媒体混发");
-    const selected = b.topicId === undefined ? originalTopic : b.topicId;
-    const topic = selected == null || selected === "" ? null : Number(selected);
+    const topicId = b.topicId === undefined ? existing?.topic_id : b.topicId;
+    const topic = topicId == null || topicId === "" ? null : Number(topicId);
     if (topic !== null && (!Number.isSafeInteger(topic) || topic < 1 || !one("SELECT id FROM topics WHERE id=?", topic)))
       fail(400, "主题不存在");
-    db.exec("BEGIN");
-    try {
-      if (id) {
+    if (id) {
+      run(
+        "UPDATE posts SET title=?,body=?,tags=?,topic_id=?,unlock_at=?,updated_at=? WHERE id=?",
+        title,
+        body,
+        JSON.stringify(tags),
+        topic,
+        unlockAt,
+        now(),
+        id,
+      );
+      // 只解绑移除的媒体。留言以图片 ID 定位，保留的图片及其留言仍属原作品。
+      run(
+        "UPDATE media SET post_id=NULL WHERE post_id=? AND id NOT IN (SELECT value FROM json_each(?))",
+        id, JSON.stringify(media),
+      );
+    } else {
+      const createdAt = now();
+      id = Number(
         run(
-          "UPDATE posts SET title=?,body=?,tags=?,topic_id=?,updated_at=? WHERE id=?",
+          "INSERT INTO posts(user_id,title,body,tags,topic_id,unlock_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+          req.user.id,
           title,
           body,
           JSON.stringify(tags),
           topic,
-          now(),
-          id,
-        );
-        run("UPDATE media SET post_id=NULL WHERE post_id=?", id);
-      } else
-        id = Number(
-          run(
-            "INSERT INTO posts(user_id,title,body,tags,topic_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-            req.user.id,
-            title,
-            body,
-            JSON.stringify(tags),
-            topic,
-            now(),
-            now(),
-          ).lastInsertRowid,
-        );
-      for (const m of files)
-        run("UPDATE media SET post_id=? WHERE id=?", id, m.id);
-      if (receipt) run(
-        "INSERT INTO post_requests(user_id,request_id,post_id,payload_hash) VALUES(?,?,?,?)",
-        req.user.id, receipt.id, id, receipt.hash,
+          unlockAt,
+          createdAt,
+          createdAt,
+        ).lastInsertRowid,
       );
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
     }
+    for (const m of files)
+      run("UPDATE media SET post_id=? WHERE id=?", id, m.id);
     return id;
   }
   app.post("/api/posts", auth, (req, res) => {
-    let receipt;
-    if (req.body?.requestId !== undefined) {
-      const { requestId, title, body, tags, topicId, mediaIds } = req.body;
-      if (typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(requestId))
-        fail(400, "发布请求标识无效");
-      receipt = { id: requestId, hash: digest(JSON.stringify([title, body, tags, topicId, mediaIds])) };
-      const previous = one("SELECT * FROM post_requests WHERE user_id=? AND request_id=?", req.user.id, requestId);
-      if (previous) {
-        if (previous.payload_hash !== receipt.hash) fail(409, "该回忆已发布，请返回话题查看");
-        return ok(res, mapped(visible(previous.post_id), req.user.id));
+    const { requestId, requestRevision, title, body, tags, topicId, mediaIds, unlockAt } = req.body ?? {};
+    if (requestId !== undefined && !validRequestId(requestId)) fail(400, "投稿请求标识无效");
+    if (requestRevision !== undefined && (!requestId || !Number.isSafeInteger(requestRevision) || requestRevision < 1))
+      fail(400, "投稿修订号必须与请求标识一起提供，且为正整数");
+    const { post, created } = transaction("BEGIN IMMEDIATE", () => {
+      let payloadHash;
+      if (requestId !== undefined) {
+        payloadHash = digest(JSON.stringify([title, body ?? "", tags, topicId ?? null, mediaIds ?? [], unlockAt ?? null]));
+        const previous = one(
+          "SELECT post_id,payload_hash,revision FROM post_requests WHERE user_id=? AND request_id=?",
+          req.user.id, requestId,
+        );
+        if (previous) {
+          let post = visible(previous.post_id);
+          if (previous.revision !== null && requestRevision !== undefined && requestRevision < previous.revision)
+            fail(409, "已收到更新的投稿，请查看已发布作品");
+          const newer = previous.revision !== null && requestRevision !== undefined && requestRevision > previous.revision;
+          // 旧版话题投稿只记录五个原始字段的摘要，不含开启时间。
+          const samePayload = previous.payload_hash === payloadHash ||
+            (unlockAt == null && previous.payload_hash === digest(JSON.stringify([title, body, tags, topicId, mediaIds])));
+          if (!samePayload) {
+            if (previous.revision === null) fail(409, "作品已另行编辑，请打开已发布作品确认修改");
+            if (!newer) fail(409, "同一请求标识不能提交不同的作品");
+            save(req, post);
+            post = visible(post.id);
+          }
+          // 即使用户改回了首次提交的文字，也必须记录较新的修订号，阻止迟到的中间版本。
+          if (newer)
+            run("UPDATE post_requests SET payload_hash=?,revision=? WHERE user_id=? AND request_id=?",
+              payloadHash, requestRevision, req.user.id, requestId);
+          return { post: mapped(post, req.user.id), created: false };
+        }
       }
-    }
-    const id = save(req, null, null, receipt);
-    event(req.user, "POST_CREATE");
-    ok(res, mapped(visible(id), req.user.id));
+      const id = save(req);
+      if (requestId !== undefined)
+        run(
+          "INSERT INTO post_requests(user_id,request_id,payload_hash,post_id,revision) VALUES(?,?,?,?,?)",
+          req.user.id, requestId, payloadHash, id, requestRevision ?? 1,
+        );
+      return { post: mapped(visible(id), req.user.id), created: true };
+    });
+    if (created) event(req.user, "POST_CREATE");
+    ok(res, post);
   });
   app.put("/api/posts/:id", auth, (req, res) => {
-    const p = visible(req.params.id);
-    if (p.user_id !== req.user.id) fail(403, "只能编辑自己的内容");
-    const id = save(req, p.id, p.topic_id);
+    const id = transaction("BEGIN IMMEDIATE", () => {
+      const id = save(req, visible(req.params.id));
+      // 作品已从详情编辑过，旧发布表单还能确认原请求，但不能覆盖这次编辑。
+      run("UPDATE post_requests SET revision=NULL WHERE user_id=? AND post_id=?", req.user.id, id);
+      return id;
+    });
     ok(res, mapped(visible(id), req.user.id));
   });
   app.delete("/api/posts/:id", auth, (req, res) => {
@@ -572,15 +679,16 @@ export function createApp({
     }
   }
   app.put("/api/posts/:id/rating", auth, (req, res) => {
-    const p = visible(req.params.id);
-    if (p.user_id === req.user.id) fail(403, "不能给自己的内容评分");
     const s = req.body.score;
     if (!Number.isInteger(s) || s < 1 || s > 5)
       fail(400, "分数须为 1-5 的整数");
     const { sequence } = req.body;
     if (sequence !== undefined && (!Number.isSafeInteger(sequence) || sequence < 1))
       fail(400, "评分序号必须为正整数");
+    const postId = req.params.id;
     const changed = transaction("BEGIN IMMEDIATE", () => {
+      const p = readablePost(postId);
+      if (p.user_id === req.user.id) fail(403, "不能给自己的内容评分");
       if (sequence !== undefined) {
         const token = req.headers.authorization.replace(/^Bearer /, "");
         const result = run(
@@ -598,22 +706,41 @@ export function createApp({
       return true;
     });
     if (changed) event(req.user, "RATING_UPSERT");
-    ok(res, mapped(p, req.user.id));
+    ok(res, mapped(visible(postId), req.user.id));
+  });
+  const publicComments = `
+    SELECT c.id,c.body,c.user_id,c.author,c.created_at,
+           a.media_id AS mediaId,a.x,a.y
+    FROM visible_comments c
+    LEFT JOIN comment_photo_anchors a ON a.comment_id=c.id
+    WHERE c.post_id=?`;
+  function requirePostPhoto(postId, mediaId) {
+    if (!one("SELECT id FROM media WHERE id=? AND post_id=? AND type='image'", mediaId, postId))
+      fail(404, "照片不存在或已移除");
+  }
+  app.get("/api/posts/:id/media/:mediaId/notes", (req, res) => {
+    const { id, mediaId } = req.params;
+    const notes = transaction("BEGIN", () => {
+      readablePost(id);
+      requirePostPhoto(id, mediaId);
+      return all(publicComments + " AND a.media_id=? ORDER BY c.id DESC", id, mediaId);
+    });
+    ok(res, notes);
   });
   app.get("/api/posts/:id/comments", (req, res) => {
     const [requestedPage, pageSize] = page(req);
     const result = transaction("BEGIN", () => {
-      visible(req.params.id);
-      const { total, newest } = one(
-        "SELECT count(*) total, coalesce(max(id),0) newest FROM comments WHERE post_id=? AND status='ACTIVE'",
+      readablePost(req.params.id);
+      const { total, ids } = one(
+        "SELECT count(*) total, group_concat(id ORDER BY id) ids FROM visible_comments WHERE post_id=?",
         req.params.id,
       );
-      // 新评论的 ID 递增，已有评论只能逻辑删除。同一最大有效 ID 下，删除会改变总数。
-      const orderVersion = newest + ":" + total;
+      // 删除和恢复两个不同作者后，评论总数和最新 ID 都可能相同。
+      const orderVersion = digest(ids ?? "");
       const reset = req.query.orderVersion !== undefined && req.query.orderVersion !== orderVersion;
       const actualPage = reset ? 1 : requestedPage;
       const items = all(
-        "SELECT c.id,c.body,c.user_id,u.nickname author,c.created_at FROM comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? AND c.status='ACTIVE' ORDER BY c.id DESC LIMIT ? OFFSET ?",
+        publicComments + " ORDER BY c.id DESC LIMIT ? OFFSET ?",
         req.params.id, pageSize, (actualPage - 1) * pageSize,
       );
       return { items, page: actualPage, pageSize, total, orderVersion };
@@ -621,44 +748,66 @@ export function createApp({
     ok(res, result);
   });
   app.post("/api/posts/:id/comments", auth, (req, res) => {
-    const p = visible(req.params.id);
-    const body = text(req.body.body, 500, { countCodePoints: true });
-    const { requestId } = req.body;
-    if (requestId !== undefined &&
-        (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(requestId)))
-      fail(400, "评论请求标识无效");
-    const created = transaction("BEGIN IMMEDIATE", () => {
+    const { created, photoNoteId } = transaction("BEGIN IMMEDIATE", () => {
+      const p = readablePost(req.params.id);
+      const body = text(req.body?.body, 500, { countCodePoints: true });
+      const { requestId, mediaId, x, y } = req.body;
+      const hasAnchor = mediaId !== undefined || x !== undefined || y !== undefined;
+      if (hasAnchor) {
+        if (!Number.isSafeInteger(mediaId) || mediaId < 1 ||
+            ![x, y].every(value => Number.isFinite(value) && value >= 0 && value <= 1))
+          fail(400, "照片留言需要图片 ID 和 0 到 1 之间的横纵坐标");
+        requirePostPhoto(p.id, mediaId);
+      }
       if (requestId !== undefined) {
+        if (!validRequestId(requestId))
+          fail(400, "评论请求标识无效");
         const existing = one(
-          `SELECT c.body FROM comment_requests r JOIN comments c ON c.id=r.comment_id
+          `SELECT c.id,c.body,c.status,a.media_id AS mediaId,a.x,a.y
+           FROM comment_requests r JOIN comments c ON c.id=r.comment_id
+           LEFT JOIN comment_photo_anchors a ON a.comment_id=c.id
            WHERE r.user_id=? AND r.post_id=? AND r.request_id=?`,
           req.user.id, p.id, requestId,
         );
         if (existing) {
-          if (existing.body !== body) fail(409, "同一请求标识不能提交不同的评论");
-          return false;
+          if (existing.body !== body || existing.mediaId !== (mediaId ?? null) ||
+              existing.x !== (x ?? null) || existing.y !== (y ?? null))
+            fail(409, "同一请求标识不能提交不同的评论");
+          if (hasAnchor && existing.status !== "ACTIVE")
+            fail(409, "这条留言已删除，请取消后重新留言");
+          return { created: false, photoNoteId: hasAnchor ? existing.id : null };
         }
       }
       const comment = run(
         "INSERT INTO comments(post_id,user_id,body,created_at) VALUES(?,?,?,?)",
         p.id, req.user.id, body, now(),
       );
+      if (hasAnchor)
+        run(
+          "INSERT INTO comment_photo_anchors(comment_id,media_id,x,y) VALUES(?,?,?,?)",
+          comment.lastInsertRowid, mediaId, x, y,
+        );
       if (requestId !== undefined)
         run(
           "INSERT INTO comment_requests(user_id,post_id,request_id,comment_id) VALUES(?,?,?,?)",
           req.user.id, p.id, requestId, comment.lastInsertRowid,
         );
-      return true;
+      return { created: true, photoNoteId: hasAnchor ? Number(comment.lastInsertRowid) : null };
     });
     if (created) event(req.user, "COMMENT_CREATE");
-    ok(res, null);
+    ok(res, photoNoteId === null ? null : { id: photoNoteId });
   });
   app.delete("/api/comments/:id", auth, (req, res) => {
-    const c = one("SELECT * FROM comments WHERE id=?", req.params.id);
-    if (!c) fail(404, "评论不存在");
-    if (c.user_id !== req.user.id && req.user.role !== "ADMIN")
-      fail(403, "无权删除评论");
-    run("UPDATE comments SET status='DELETED' WHERE id=?", c.id);
+    transaction("BEGIN IMMEDIATE", () => {
+      const comment = one(
+        "SELECT c.user_id,p.unlock_at FROM comments c JOIN posts p ON p.id=c.post_id WHERE c.id=?",
+        req.params.id,
+      );
+      if (!comment || isSealed(comment)) fail(404, "评论不存在");
+      if (comment.user_id !== req.user.id && req.user.role !== "ADMIN")
+        fail(403, "无权删除评论");
+      run("UPDATE comments SET status='DELETED' WHERE id=?", req.params.id);
+    });
     ok(res, null);
   });
   app.use("/api/admin", auth, admin);
@@ -747,12 +896,14 @@ export function createApp({
       totalUsers: one("SELECT count(*) n FROM users WHERE role='USER'").n,
       totalPosts: one("SELECT count(*) n FROM posts").n,
       totalComments: one(
-        "SELECT count(*) n FROM comments WHERE status='ACTIVE'",
+        `SELECT count(*) n FROM visible_comments c
+         JOIN posts p ON p.id=c.post_id JOIN users u ON u.id=p.user_id
+         WHERE ${publicPostSQL} AND ${openedPostSQL}`,
       ).n,
       activeToday: daily.at(-1).active,
       daily,
       tags: all(
-        "SELECT j.value name,count(*) count FROM posts p,json_each(p.tags) j WHERE p.status='PUBLISHED' GROUP BY j.value ORDER BY count DESC LIMIT 8",
+        `SELECT j.value name,count(*) count FROM posts p,json_each(p.tags) j WHERE p.status='PUBLISHED' AND ${openedPostSQL} GROUP BY j.value ORDER BY count DESC LIMIT 8`,
       ),
     });
   });
@@ -788,7 +939,7 @@ export function createApp({
         role,
         now(),
       );
-    run(
+    const featuredTopic = run(
       "INSERT INTO topics(title,description,color) VALUES(?,?,?)",
       "收集一束光",
       "窗边、树下、回家路上。记录光落下的地方。",
@@ -826,7 +977,7 @@ export function createApp({
         title,
         body,
         JSON.stringify(tags),
-        1,
+        featuredTopic.lastInsertRowid,
         new Date(Date.now() - (i - 1) * 86400000).toISOString(),
         now(),
       );
@@ -836,5 +987,10 @@ export function createApp({
       `首次演示账号 admin / demo / river，共用初始密码：${password}（仅本机显示，请自行保存）`,
     );
   }
+  run(
+    `INSERT INTO topics(title,description)
+     SELECT '共同回忆','用照片和文字一起记录共同经历的时刻。'
+     WHERE NOT EXISTS(SELECT 1 FROM topics WHERE title='共同回忆' AND creator_id IS NULL)`,
+  );
   return { app, db };
 }

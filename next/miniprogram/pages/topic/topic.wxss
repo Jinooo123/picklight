@@ -1,0 +1,2 @@
+.topic-byline { justify-content: flex-start; }
+.published-at { white-space: nowrap; }
