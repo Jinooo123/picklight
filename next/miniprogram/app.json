@@ -4,7 +4,10 @@
     "pages/editor/editor",
     "pages/me/me",
     "pages/auth/auth",
-    "pages/detail/detail"
+    "pages/detail/detail",
+    "pages/topics/topics",
+    "pages/topic/topic",
+    "pages/topic-form/topic-form"
   ],
   "window": {
     "navigationBarTitleText": "片刻 MOMENT",

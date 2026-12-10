@@ -1,0 +1,12 @@
+<view class="page">
+  <view class="heading">共同回忆</view>
+  <button bindtap="create">发起话题</button>
+  <view wx:if="{{loading}}" class="notice">正在读取话题…</view>
+  <button wx:elif="{{error}}" class="secondary" bindtap="refresh">{{error}} · 重试</button>
+  <view wx:elif="{{!topics.length}}" class="empty">还没有话题，可以发起第一个共同回忆。</view>
+  <navigator wx:for="{{topics}}" wx:key="id" class="card" url="/pages/topic/topic?id={{item.id}}">
+    <view class="card-title">{{item.title}}</view>
+    <view class="body">{{item.description}}</view>
+    <view class="meta"><text>{{item.creatorName || '片刻编辑部'}} 发起</text><text>{{item.postCount}} 条回忆 ›</text></view>
+  </navigator>
+</view>

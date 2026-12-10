@@ -11,7 +11,10 @@
 | GET | /me | 已登录；返回不含密码的本人资料 |
 | PUT | /me/password | oldPassword,password；成功撤销所有会话 |
 | GET | /me/posts | 已登录；自己的非删除内容分页 |
-| GET | /topics | 主题列表，含公开内容数量 |
+| GET | /topics | 话题列表，含发起人 ID、昵称及公开投稿数 postCount |
+| POST | /topics | 已登录。必填 title（1–60 字）、description（1–300 字），返回新话题 |
+| GET | /topics/:id | 公开。返回话题、发起人及当前公开投稿数，话题不存在返回 404 |
+| GET | /topics/:id/posts | 公开。返回 {topic,items,nextCursor}。pageSize 默认 12、最大 50，续页将 nextCursor 原样传给 before，末页游标为 null |
 | GET | /tags | 最多20个公开内容标签及数量 |
 | POST | /media | 已登录；multipart字段file；返回id,url,type |
 | GET | /posts | page默认1，pageSize默认12最大50，q、tag、topic、from、to可选，tag 可重复传入 |
@@ -30,7 +33,9 @@
 | GET | /admin/stats | 管理员；totalUsers,totalPosts,totalComments,activeToday,daily,tags,asOf |
 | GET | /admin/audit | 管理员；最近100条管理操作 |
 
-分页返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
+话题投稿沿用 `POST /posts`。同一账号重试同一次发布时使用相同的 `requestId`（1–80 个英文字母、数字、下划线或短横线）。内容相同会返回原作品，内容不同返回 409。编辑时省略 `topicId` 会保留原话题，传 `null` 可解除关联。作品页按创建时间和 ID 倒序排列，删除或下架作品后公开计数随之更新。
+
+使用页码的接口返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
 
 发现页可用 `GET /posts?id=123&tag=摄影` 核对一张卡片是否仍满足当前筛选。正整数 `id` 与其他条件取交集，未命中返回空列表。
 
