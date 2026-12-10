@@ -4,6 +4,41 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createApp } from "./app.js";
+import { loadEditorForm } from '../miniprogram/tests/load-commonjs.js';
+
+test('集成验收：话题有序发图、定位留言、后台审核与下架同步', async t => {
+  const { req, signup, db, base } = await fixture(t);
+  const a = await signup('flowauthor'), b = await signup('flowreader'), manager = await signup('flowadmin');
+  db.prepare("UPDATE users SET role='ADMIN' WHERE id=?").run(manager.user.id);
+  const topic = (await req('/topics', 'POST', { title: '接力赛', description: '共同回忆' }, a.token)).data;
+  const first = await uploadPng(req, a.token), second = await uploadPng(req, a.token);
+  const post = (await req('/posts', 'POST', { title: '交棒', body: '终点前', tags: ['校园'], topicId: topic.id, mediaIds: [second.id, first.id] }, a.token)).data;
+  assert.deepEqual(post.media.map(m => m.id), [second.id, first.id]);
+  await req(`/posts/${post.id}/comments`, 'POST', { body: '接住了', mediaId: second.id, x: 0.25, y: 0.6 }, b.token);
+  assert.equal((await req(`/admin/posts/${post.id}`, 'GET', null, b.token)).status, 403);
+  let detail = (await req(`/admin/posts/${post.id}`, 'GET', null, manager.token)).data;
+  assert.equal(detail.comments[0].mediaId, second.id);
+  assert.equal(detail.comments[0].x, 0.25);
+  assert.equal((await req(`/admin/posts/${post.id}`, 'PATCH', { status: 'HIDDEN', reason: '集成验收下架' }, manager.token)).status, 200);
+  assert.equal((await req(`/posts/${post.id}`)).status, 404);
+  assert.equal((await req(`/topics/${topic.id}`)).data.postCount, 0);
+  assert.equal((await req(`/topics/${topic.id}/posts`)).data.items.length, 0);
+  assert.equal((await fetch(base + second.url)).status, 404);
+  detail = (await req(`/admin/posts/${post.id}`, 'GET', null, manager.token)).data;
+  assert.equal(detail.history[0].reason, '集成验收下架');
+  assert.equal((await fetch(`${base}/api/admin/posts/${post.id}/media/${second.id}?token=${manager.token}`)).status, 200);
+  assert.equal((await fetch(`${base}/api/admin/posts/${post.id}/media/${second.id}?token=${b.token}`)).status, 403);
+  assert.equal((await req('/admin/users?status=ACTIVE&q=flowreader', 'GET', null, manager.token)).data.total, 1);
+  await req(`/admin/comments/${detail.comments[0].id}`, 'DELETE', null, manager.token);
+  assert.equal((await req(`/admin/posts/${post.id}`, 'GET', null, manager.token)).data.comments.length, 0);
+  await req(`/admin/posts/${post.id}`, 'PATCH', { status: 'PUBLISHED' }, manager.token);
+  assert.equal((await req(`/topics/${topic.id}`)).data.postCount, 1);
+  const capsule = (await req('/posts', 'POST', { title: '封存', body: '不可提前看', tags: [], mediaIds: [], unlockAt: new Date(Date.now() + 60000).toISOString() }, a.token)).data;
+  const preview = (await req(`/admin/posts/${capsule.id}`, 'GET', null, manager.token)).data;
+  assert.equal(preview.sealed, true);
+  assert.equal(preview.body, '');
+  assert.deepEqual(preview.comments, []);
+});
 async function fixture(t, options = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), "moment-test-"));
   const { app, db } = createApp({ directory, ...options });
@@ -575,7 +610,7 @@ test("小程序话题页：双击发布、返回刷新、断线重试", async t 
   vm.runInNewContext(draftsSource, { ...runtime, module: drafts });
   const editor = { exports: {} };
   const editorSource = readFileSync(new URL("../miniprogram/pages/editor/form.js", import.meta.url), "utf8");
-  vm.runInNewContext(editorSource, { ...runtime, module: editor, require: name => name === "../../drafts" ? drafts.exports : api });
+  editor.exports = loadEditorForm({ ...runtime, api, box: drafts.exports });
   function openPage(name, options = {}) {
     let page;
     const source = readFileSync(new URL(`../miniprogram/pages/${name}/${name}.js`, import.meta.url), "utf8");

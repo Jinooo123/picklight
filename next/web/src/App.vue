@@ -10,6 +10,7 @@ import {
 } from "vue";
 import { nextRatingSequence } from "./rating-sequence.js";
 import PhotoNotes from "./PhotoNotes.vue";
+import AdminReview from "./AdminReview.vue";
 import { readCommentWindow } from "../../miniprogram/comment-pages.js";
 import {
   Aperture,
@@ -1134,7 +1135,7 @@ async function loadAdmin() {
       const result = await api(tab === "overview" ? "/admin/stats" : "/admin/audit");
       if (current()) (tab === "overview" ? stats : audit).value = result;
     } else {
-      const result = await api("/admin/" + tab + "?pageSize=50&q=" + encodeURIComponent(searchAdmin.value));
+      const result = { items: [], total: 0 };
       if (current()) {
         adminRows.value = result.items;
         total.value = result.total;
@@ -2063,97 +2064,7 @@ onMounted(async () => {
               </p>
             </section>
           </template>
-          <section
-            class="table-box"
-            v-else-if="adminTab === 'users' || adminTab === 'posts'"
-          >
-            <form class="search" @submit.prevent="loadAdmin()">
-              <Search :size="18" /><input
-                v-model="searchAdmin"
-                placeholder="按账号、作者或内容查询"
-              /><button>查询</button>
-            </form>
-            <p class="tip">
-              共 {{ total }} 条，当前展示前 50 条；可使用搜索缩小范围。
-            </p>
-            <div class="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>
-                      {{ adminTab === "users" ? "账号 / 昵称" : "标题 / 作者" }}
-                    </th>
-                    <th>状态</th>
-                    <th>创建时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="r in adminRows">
-                    <td>#{{ r.id }}</td>
-                    <td>
-                      <template v-if="r.sealed">
-                        <b>封存中的时光胶囊</b>
-                        <small>{{ openingTime(r.unlockAt) }} 开启</small>
-                      </template>
-                      <template v-else><b>{{ r.title || r.username }}</b
-                      ><small>{{ r.author || r.nickname }}</small>
-                      </template>
-                    </td>
-                    <td>
-                      <span class="status">{{
-                        {
-                          ACTIVE: "正常",
-                          DISABLED: "已禁用",
-                          DELETED: "已删除",
-                          PUBLISHED: "已发布",
-                          HIDDEN: "已下架",
-                        }[r.status]
-                      }}</span>
-                    </td>
-                    <td>{{ date(r.created_at || r.createdAt) }}</td>
-                    <td>
-                      <template v-if="r.role !== 'ADMIN'"
-                        ><button
-                          v-if="r.status !== 'DELETED'"
-                          @click="
-                            moderate(
-                              r,
-                              adminTab === 'users'
-                                ? r.status === 'ACTIVE'
-                                  ? 'DISABLED'
-                                  : 'ACTIVE'
-                                : r.status === 'PUBLISHED'
-                                  ? 'HIDDEN'
-                                  : 'PUBLISHED',
-                            )
-                          "
-                        >
-                          {{
-                            r.status === "ACTIVE"
-                              ? "禁用"
-                              : r.status === "PUBLISHED"
-                                ? "下架"
-                                : "恢复"
-                          }}</button
-                        ><button
-                          v-if="r.status !== 'DELETED'"
-                          class="danger"
-                          @click="moderate(r, 'DELETED')"
-                        >
-                          删除
-                        </button></template
-                      ><span v-else>受保护</span>
-                    </td>
-                  </tr>
-                  <tr v-if="!adminRows.length">
-                    <td colspan="5">暂无匹配记录</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <AdminReview v-else-if="adminTab === 'users' || adminTab === 'posts'" :kind="adminTab" :api="api" :token="token" />
           <section class="table-box" v-else>
             <h2>最近 100 次管理操作</h2>
             <div class="table-scroll">

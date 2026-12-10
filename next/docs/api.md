@@ -1,5 +1,9 @@
 # 片刻 API
 
+2026-12-11 集成补充：发布与编辑的 `mediaIds` 顺序会持久化，并在列表、详情与审核预览中保留；旧数据按原媒体 ID 顺序迁移。
+
+当前 Node 服务的管理员入口：`GET /admin/users` 支持 q、status、page、pageSize；`GET /admin/posts/:id` 返回作品、有效 comments 和处理 history。`PATCH /admin/posts/:id` 接受 status 和最多500字的 reason（下架时旧客户端省略原因采用“管理员下架”）。`DELETE /admin/comments/:id` 删除指定评论并记录历史。`GET /admin/posts/:id/media/:mediaId` 提供受保护的审核原图/视频，可使用有效管理员 query token；封存和不可见胶囊仍拒绝读取。上述路径均位于 `/api` 下，普通用户无权访问。
+
 前缀 `/api`。JSON成功响应 `{code:0,message:"成功",data:...}`；错误返回对应HTTP状态并使用 `{code:HTTP状态,message:"可读原因",data:null}`。认证为 `Authorization: Bearer <token>`。日期字段为UTC ISO8601，日期筛选按北京时间。ID为整数。
 
 | 方法 | 路径 | 权限/输入 |

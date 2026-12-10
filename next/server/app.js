@@ -68,6 +68,12 @@ export function createApp({
   const openedPostSQL = (asOf = now()) =>
     `(p.unlock_at IS NULL OR p.unlock_at <= '${asOf.replaceAll("'", "''")}')`;
   transaction("BEGIN IMMEDIATE", () => {
+    if (!all("PRAGMA table_info(media)").some(column => column.name === "position")) {
+      db.exec("ALTER TABLE media ADD COLUMN position INTEGER NOT NULL DEFAULT 0");
+      db.exec("UPDATE media SET position=(SELECT count(*) FROM media prior WHERE prior.post_id=media.post_id AND prior.id<media.id) WHERE post_id IS NOT NULL");
+    }
+    if (!all("PRAGMA table_info(audit)").some(column => column.name === "reason"))
+      db.exec("ALTER TABLE audit ADD COLUMN reason TEXT NOT NULL DEFAULT ''");
     if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id"))
       db.exec("ALTER TABLE topics ADD COLUMN creator_id INTEGER REFERENCES users(id)");
     if (!all("PRAGMA table_info(posts)").some(column => column.name === "unlock_at"))
@@ -199,7 +205,7 @@ export function createApp({
       body: p.body,
       tags: JSON.parse(p.tags),
       media: all(
-        "SELECT id,url,type FROM media WHERE post_id=? ORDER BY id",
+        "SELECT id,url,type FROM media WHERE post_id=? ORDER BY position,id",
         p.id,
       ),
       average: r.average,
@@ -619,8 +625,7 @@ export function createApp({
         ).lastInsertRowid,
       );
     }
-    for (const m of files)
-      run("UPDATE media SET post_id=? WHERE id=?", id, m.id);
+    files.forEach((m, position) => run("UPDATE media SET post_id=?,position=? WHERE id=?", id, position, m.id));
     return id;
   }
   app.post("/api/posts", auth, (req, res) => {
@@ -827,35 +832,50 @@ export function createApp({
     });
     ok(res, null);
   });
+  // 媒体元素不能设置 Authorization；仅此受保护审核入口接受有效管理员会话。
+  app.get("/api/admin/posts/:id/media/:mediaId", (req, res, next) => {
+    if (!req.headers.authorization && typeof req.query.token === "string")
+      req.headers.authorization = "Bearer " + req.query.token;
+    next();
+  }, auth, admin, (req, res) => {
+    const post = one("SELECT * FROM posts WHERE id=?", req.params.id);
+    if (!post) fail(404, "内容不存在");
+    const media = mapped(post).media.find(item => String(item.id) === req.params.mediaId);
+    if (!media) fail(404, "媒体不可见");
+    res.sendFile(path.join(uploads, path.basename(media.url)), { acceptRanges: true, cacheControl: false });
+  });
   app.use("/api/admin", auth, admin);
   app.get("/api/admin/users", (req, res) => {
     const [p, s] = page(req);
     const q = "%" + (req.query.q || "") + "%";
+    const status = String(req.query.status || "");
+    if (status && !["ACTIVE", "DISABLED", "DELETED"].includes(status)) fail(400, "状态错误");
+    const clause = "(username LIKE ? OR nickname LIKE ?)" + (status ? " AND status=?" : "");
+    const params = status ? [q, q, status] : [q, q];
     ok(res, {
       items: all(
-        "SELECT * FROM users WHERE username LIKE ? OR nickname LIKE ? ORDER BY id DESC LIMIT ? OFFSET ?",
-        q,
-        q,
+        "SELECT * FROM users WHERE " + clause + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        ...params,
         s,
         (p - 1) * s,
       ).map(safe),
       total: one(
-        "SELECT count(*) n FROM users WHERE username LIKE ? OR nickname LIKE ?",
-        q,
-        q,
+        "SELECT count(*) n FROM users WHERE " + clause,
+        ...params,
       ).n,
       page: p,
       pageSize: s,
     });
   });
-  const audit = (u, type, id, action) =>
+  const audit = (u, type, id, action, reason = "") =>
     run(
-      "INSERT INTO audit(admin_id,target_type,target_id,action,created_at) VALUES(?,?,?,?,?)",
+      "INSERT INTO audit(admin_id,target_type,target_id,action,created_at,reason) VALUES(?,?,?,?,?,?)",
       u.id,
       type,
       id,
       action,
       now(),
+      reason,
     );
   app.patch("/api/admin/users/:id", (req, res) => {
     const u = one("SELECT * FROM users WHERE id=?", req.params.id);
@@ -869,13 +889,33 @@ export function createApp({
     ok(res, null);
   });
   app.get("/api/admin/posts", (req, res) => ok(res, listing(req, true)));
+  app.get("/api/admin/posts/:id", (req, res) => {
+    const post = one("SELECT * FROM posts WHERE id=?", req.params.id);
+    if (!post) fail(404, "内容不存在");
+    const result = mapped(post, req.user.id);
+    const restricted = result.sealed || (result.isCapsule && (post.status !== "PUBLISHED" || !result.media.length && !result.body));
+    const history = all("SELECT a.*,u.nickname admin FROM audit a JOIN users u ON u.id=a.admin_id WHERE a.target_type='POST' AND a.target_id=? ORDER BY a.id DESC", post.id);
+    ok(res, { ...result, comments: restricted ? [] : all(publicComments + " ORDER BY c.id DESC", post.id), history });
+  });
+  app.delete("/api/admin/comments/:id", (req, res) => {
+    const comment = one("SELECT * FROM comments WHERE id=? AND status='ACTIVE'", req.params.id);
+    if (!comment) fail(404, "评论不存在");
+    transaction("BEGIN IMMEDIATE", () => {
+      run("UPDATE comments SET status='DELETED' WHERE id=?", comment.id);
+      audit(req.user, "POST", comment.post_id, "DELETE_COMMENT", "删除评论 #" + comment.id);
+    });
+    ok(res, null);
+  });
   app.patch("/api/admin/posts/:id", (req, res) => {
     if (!one("SELECT id FROM posts WHERE id=?", req.params.id))
       fail(404, "内容不存在");
     if (!["PUBLISHED", "HIDDEN", "DELETED"].includes(req.body.status))
       fail(400, "状态错误");
-    run("UPDATE posts SET status=? WHERE id=?", req.body.status, req.params.id);
-    audit(req.user, "POST", req.params.id, req.body.status);
+    const reason = req.body.status === "HIDDEN" ? text(req.body.reason ?? "管理员下架", 500) : req.body.reason ? text(req.body.reason, 500) : "";
+    transaction("BEGIN IMMEDIATE", () => {
+      run("UPDATE posts SET status=? WHERE id=?", req.body.status, req.params.id);
+      audit(req.user, "POST", req.params.id, req.body.status, reason);
+    });
     ok(res, null);
   });
   app.get("/api/admin/audit", (req, res) =>

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createApp } from "./app.js";
 import vm from "node:vm";
 import { randomBytes } from "node:crypto";
+import { loadEditorForm } from '../miniprogram/tests/load-commonjs.js';
 
 // Exercise the same page lifecycle and event handlers used by WXML, with isolated device storage.
 function device() {
@@ -48,7 +49,7 @@ function device() {
   run("drafts.js", { module });
   h.box = module.exports;
   const editorModule = { exports: {} };
-  run("pages/editor/form.js", { module: editorModule, require: path => path.endsWith("drafts") ? h.box : api });
+  editorModule.exports = loadEditorForm({ wx, api, box: h.box, getApp: () => app });
   h.page = name => {
     let page;
     run("pages/" + name + "/" + name + ".js", {
