@@ -13,10 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const now = () => new Date().toISOString();
-const isSealed = post => post.unlock_at != null && post.unlock_at > now();
 const publicPostSQL = "p.status='PUBLISHED' AND u.status='ACTIVE'";
-const openedPostSQL = "(p.unlock_at IS NULL OR p.unlock_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
 const hash = (p) => {
   const salt = randomBytes(16).toString("hex");
   return salt + ":" + scryptSync(p, salt, 64).toString("hex");
@@ -50,6 +47,7 @@ function isoMediaFormat(buffer) {
 export function createApp({
   directory = path.join(root, "data"),
   seed = false,
+  clock = () => Date.now(),
 } = {}) {
   mkdirSync(directory, { recursive: true });
   const uploads = path.join(directory, "uploads");
@@ -60,6 +58,15 @@ export function createApp({
   const one = (q, ...p) => db.prepare(q).get(...p),
     all = (q, ...p) => db.prepare(q).all(...p),
     run = (q, ...p) => db.prepare(q).run(...p);
+  const clockMs = () => {
+    const value = Number(clock());
+    if (!Number.isFinite(value)) throw new TypeError("clock must return a finite timestamp");
+    return value;
+  };
+  const now = () => new Date(clockMs()).toISOString();
+  const isSealed = (post, asOf = now()) => post.unlock_at != null && post.unlock_at > asOf;
+  const openedPostSQL = (asOf = now()) =>
+    `(p.unlock_at IS NULL OR p.unlock_at <= '${asOf.replaceAll("'", "''")}')`;
   transaction("BEGIN IMMEDIATE", () => {
     if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id"))
       db.exec("ALTER TABLE topics ADD COLUMN creator_id INTEGER REFERENCES users(id)");
@@ -155,7 +162,7 @@ export function createApp({
       "INSERT INTO sessions VALUES(?,?,?)",
       digest(token),
       u.id,
-      new Date(Date.now() + 7 * 86400000).toISOString(),
+      new Date(clockMs() + 7 * 86400000).toISOString(),
     );
     event(u, "LOGIN");
     return { token, user: safe(u) };
@@ -173,11 +180,14 @@ export function createApp({
     if (isSealed(post)) fail(404, "时光胶囊尚未开启");
     return post;
   }
-  function mapped(p, viewer) {
-    const a = one("SELECT nickname FROM users WHERE id=?", p.user_id);
+  function mapped(p, viewer, asOf = now()) {
+    const a = one("SELECT nickname,status FROM users WHERE id=?", p.user_id);
     const { id, user_id, topic_id, status, created_at, updated_at, unlock_at: unlockAt } = p;
-    const card = { id, user_id, topic_id, status, created_at, updated_at, author: a.nickname, unlockAt, sealed: isSealed(p) };
-    if (card.sealed)
+    const sealed = isSealed(p, asOf);
+    const capsule = { unlockAt, unlock_at: unlockAt, isCapsule: Boolean(unlockAt), sealed, locked: sealed, serverTime: asOf };
+    const card = { id, user_id, topic_id, status, created_at, updated_at, author: a.nickname, ...capsule };
+    const unavailableCapsule = Boolean(unlockAt) && (status !== "PUBLISHED" || a.status !== "ACTIVE");
+    if (sealed || unavailableCapsule)
       return { ...card, title: "", body: "", tags: [], media: [], average: 0, ratingCount: 0, commentCount: 0, myScore: 0 };
     const r = one(
       "SELECT coalesce(round(avg(score),1),0) average,count(*) count FROM visible_ratings WHERE post_id=?",
@@ -222,6 +232,8 @@ export function createApp({
   };
   function listing(req, isAdmin = false, mine = false) {
     const [p, s] = page(req),
+      asOf = now(),
+      opened = openedPostSQL(asOf),
       where = [],
       params = [];
     if (!isAdmin) {
@@ -242,7 +254,7 @@ export function createApp({
     }
     if (req.query.q) {
       where.push(
-        `(u.nickname LIKE ? OR (${openedPostSQL} AND (p.title LIKE ? OR p.body LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?))))`,
+        `(u.nickname LIKE ? OR (${opened} AND (p.title LIKE ? OR p.body LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?))))`,
       );
       params.push(...Array(4).fill("%" + req.query.q + "%"));
     }
@@ -250,12 +262,12 @@ export function createApp({
       const tags = [].concat(req.query.tag).filter(Boolean);
       // A post matches when every requested tag is present in its stored tags.
       if (tags.length) {
-        where.push(openedPostSQL, "NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT value FROM json_each(p.tags))");
+        where.push(opened, "NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT value FROM json_each(p.tags))");
         params.push(JSON.stringify(tags));
       }
     }
     if (req.query.topic) {
-      where.push("p.topic_id=?");
+      where.push("p.topic_id=?", opened);
       params.push(String(req.query.topic));
     }
     if (req.query.from && req.query.to && req.query.from > req.query.to)
@@ -283,9 +295,9 @@ export function createApp({
     const orders = {
       latest: "p.created_at DESC,p.id DESC",
       rating:
-        `CASE WHEN ${openedPostSQL} THEN (SELECT coalesce(avg(score),0) FROM visible_ratings WHERE post_id=p.id) ELSE 0 END DESC,p.created_at DESC,p.id DESC`,
+        `CASE WHEN ${opened} THEN (SELECT coalesce(avg(score),0) FROM visible_ratings WHERE post_id=p.id) ELSE 0 END DESC,p.created_at DESC,p.id DESC`,
       comments:
-        `CASE WHEN ${openedPostSQL} THEN (SELECT count(*) FROM visible_comments WHERE post_id=p.id) ELSE 0 END DESC,p.created_at DESC,p.id DESC`,
+        `CASE WHEN ${opened} THEN (SELECT count(*) FROM visible_comments WHERE post_id=p.id) ELSE 0 END DESC,p.created_at DESC,p.id DESC`,
     };
     const sort = String(req.query.sort || "latest");
     if (!Object.hasOwn(orders, sort)) fail(400, "排序方式错误");
@@ -311,7 +323,7 @@ export function createApp({
           "SELECT p.* FROM json_each(?) positions JOIN posts p ON p.id=positions.value ORDER BY positions.key",
           JSON.stringify(pageIds),
         );
-        const result = { items: rows.map(row => mapped(row, req.user?.id)), page: p, pageSize: s,
+        const result = { items: rows.map(row => mapped(row, req.user?.id, asOf)), page: p, pageSize: s,
           total: ids.length, orderVersion: digest(ids.join(",")) };
         if (sort === "latest") result.snapshotMaxId = snapshotMaxId ?? ids.reduce((max, id) => Math.max(max, id), 0);
         return result;
@@ -323,7 +335,7 @@ export function createApp({
         ...params,
         s,
         (p - 1) * s,
-      ).map((x) => mapped(x, req.user?.id)),
+      ).map((x) => mapped(x, req.user?.id, asOf)),
       page: p,
       pageSize: s,
       total: one("SELECT count(*) n" + base, ...params).n,
@@ -391,17 +403,20 @@ export function createApp({
   app.get("/api/me/posts", auth, (req, res) =>
     ok(res, listing(req, false, true)),
   );
-  const publicTopicPosts = `FROM posts p JOIN users u ON u.id=p.user_id
-    WHERE ${publicPostSQL}`;
-  const topicSelect = `SELECT t.*, creator.nickname AS creatorName,
-    (SELECT count(*) ${publicTopicPosts} AND p.topic_id=t.id) AS postCount
+  const publicTopicPosts = (asOf) => `FROM posts p JOIN users u ON u.id=p.user_id
+    WHERE ${publicPostSQL} AND ${openedPostSQL(asOf)}`;
+  const topicSelect = (asOf) => `SELECT t.*, creator.nickname AS creatorName,
+    (SELECT count(*) ${publicTopicPosts(asOf)} AND p.topic_id=t.id) AS postCount
     FROM topics t LEFT JOIN users creator ON creator.id=t.creator_id`;
-  function getTopic(id) {
-    const topic = one(topicSelect + " WHERE t.id=?", id);
+  function getTopic(id, asOf = now()) {
+    const topic = one(topicSelect(asOf) + " WHERE t.id=?", id);
     if (!topic) fail(404, "话题不存在");
     return topic;
   }
-  app.get("/api/topics", (req, res) => ok(res, all(topicSelect + " ORDER BY t.id")));
+  app.get("/api/topics", (req, res) => {
+    const asOf = now();
+    ok(res, all(topicSelect(asOf) + " ORDER BY t.id"));
+  });
   app.post("/api/topics", auth, (req, res) => {
     const title = text(req.body?.title, 60);
     const description = text(req.body?.description, 300);
@@ -411,7 +426,8 @@ export function createApp({
   });
   app.get("/api/topics/:id", (req, res) => ok(res, getTopic(req.params.id)));
   app.get("/api/topics/:id/posts", (req, res) => {
-    const topic = getTopic(req.params.id);
+    const asOf = now();
+    const topic = getTopic(req.params.id, asOf);
     const [, size] = page(req);
     let boundary = "";
     const params = [topic.id];
@@ -424,20 +440,21 @@ export function createApp({
       boundary = " AND (p.created_at,p.id) < (?,?)";
       params.push(time, Number(id));
     }
-    const rows = all(`SELECT p.* ${publicTopicPosts} AND p.topic_id=? ${boundary}
+    const rows = all(`SELECT p.* ${publicTopicPosts(asOf)} AND p.topic_id=? ${boundary}
       ORDER BY p.created_at DESC,p.id DESC LIMIT ?`, ...params, size + 1);
-    const items = rows.slice(0, size).map(row => mapped(row));
+    const items = rows.slice(0, size).map(row => mapped(row, undefined, asOf));
     const last = items.at(-1);
     ok(res, { topic, items, nextCursor: rows.length > size ? last.created_at + "~" + last.id : null });
   });
-  app.get("/api/tags", (req, res) =>
+  app.get("/api/tags", (req, res) => {
+    const asOf = now();
     ok(
       res,
       all(
-        `SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE ${publicPostSQL} AND ${openedPostSQL} GROUP BY j.value ORDER BY count DESC LIMIT 20`,
+        `SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE ${publicPostSQL} AND ${openedPostSQL(asOf)} GROUP BY j.value ORDER BY count DESC LIMIT 20`,
       ),
-    ),
-  );
+    );
+  });
   app.get("/api/posts", (req, res) => ok(res, listing(req)));
   app.get("/api/posts/:id", (req, res) => {
     const token = String(req.headers.authorization || "").replace(
@@ -536,7 +553,7 @@ export function createApp({
     if (!Number.isFinite(time) || new Date(match[1]).toISOString().slice(0, 10) !== match[1])
       fail(400, "请填写带时区的有效开启时间");
     const iso = new Date(time).toISOString();
-    if (iso.length !== 24 || (iso !== previous && time <= Date.now())) fail(400, "开启时间必须晚于当前时间");
+    if (iso.length !== 24 || (iso !== previous && time <= clockMs())) fail(400, "开启时间必须晚于当前时间");
     return iso;
   }
   function save(req, existing) {
@@ -872,7 +889,7 @@ export function createApp({
   app.get("/api/admin/stats", (req, res) => {
     const daily = [];
     for (let i = 6; i >= 0; i--) {
-      const date = new Date(Date.now() + 8 * 3600000 - i * 86400000)
+      const date = new Date(clockMs() + 8 * 3600000 - i * 86400000)
         .toISOString()
         .slice(0, 10);
       daily.push({
@@ -891,19 +908,20 @@ export function createApp({
         ).n,
       });
     }
+    const asOf = now();
     ok(res, {
-      asOf: now(),
+      asOf,
       totalUsers: one("SELECT count(*) n FROM users WHERE role='USER'").n,
       totalPosts: one("SELECT count(*) n FROM posts").n,
       totalComments: one(
         `SELECT count(*) n FROM visible_comments c
          JOIN posts p ON p.id=c.post_id JOIN users u ON u.id=p.user_id
-         WHERE ${publicPostSQL} AND ${openedPostSQL}`,
+         WHERE ${publicPostSQL} AND ${openedPostSQL(asOf)}`,
       ).n,
       activeToday: daily.at(-1).active,
       daily,
       tags: all(
-        `SELECT j.value name,count(*) count FROM posts p,json_each(p.tags) j WHERE p.status='PUBLISHED' AND ${openedPostSQL} GROUP BY j.value ORDER BY count DESC LIMIT 8`,
+        `SELECT j.value name,count(*) count FROM posts p,json_each(p.tags) j WHERE p.status='PUBLISHED' AND ${openedPostSQL(asOf)} GROUP BY j.value ORDER BY count DESC LIMIT 8`,
       ),
     });
   });
@@ -978,7 +996,7 @@ export function createApp({
         body,
         JSON.stringify(tags),
         featuredTopic.lastInsertRowid,
-        new Date(Date.now() - (i - 1) * 86400000).toISOString(),
+        new Date(clockMs() - (i - 1) * 86400000).toISOString(),
         now(),
       );
     }
