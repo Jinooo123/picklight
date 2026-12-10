@@ -175,7 +175,7 @@
 
 照片留言也从 `POST /api/posts/:id/comments` 创建，附带图片 ID `mediaId` 和相对照片左上角的比例坐标 `x`、`y`。首次提交和原样重试均返回同一条有效照片留言的 `data.id`。两端通过 `GET /api/posts/:id/media/:mediaId/notes` 读取这张照片的有效留言，动态评论列表保留这三个字段供跳回原图定位。
 
-共同回忆投稿沿用作品的 `topicId`。封存作品返回 `sealed: true` 和 `unlockAt`，到期前媒体、评论和照片留言读写均按不可见处理。客户端重新读取作品后依据服务端的 `sealed` 展示内容。字段和响应约定见 [双端接口说明](../next/docs/api.md)。
+共同回忆投稿沿用作品的 `topicId`。封存作品返回 `sealed: true`、`locked: true`、`unlockAt`、`unlock_at`、`isCapsule: true` 和 `serverTime`；普通作品的开启时间为 `null`，胶囊标识及封存状态为 `false`。到期前正文、媒体、话题／标签匹配及互动接口均按封存规则处理；下架、删除或作者禁用的胶囊到期后仍不可公开，管理预览也不返回其内容。`sealed` / `locked` 与 `serverTime` 使用同一服务器时刻，客户端不能用本机时钟提前开放。字段与完整样例见[双端接口说明](../next/docs/api.md)及[时光胶囊联调说明](../next/docs/time-capsule-integration.md)。
 
 双端创建普通作品或话题投稿时可传 `requestId`。同一作者用原标识重试时只创建一条作品，响应遵循作品当前可见性。双端用 `requestRevision` 标记尚未确认的投稿修订，修改内容后递增并更新同一作品。迟到的旧版本和同版本不同内容返回 409。仅传 `requestId` 的旧客户端仍可按原内容重试。
 

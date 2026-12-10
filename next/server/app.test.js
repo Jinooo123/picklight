@@ -4,9 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createApp } from "./app.js";
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), "moment-test-"));
-  const { app, db } = createApp({ directory });
+  const { app, db } = createApp({ directory, ...options });
   const server = app.listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   const base = "http://127.0.0.1:" + server.address().port;
@@ -42,6 +42,17 @@ async function fixture(t) {
     return r.data;
   };
   return { req, signup, db, base };
+}
+async function uploadPng(req, token) {
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=", "base64")], { type: "image/png" }),
+    "capsule.png",
+  );
+  const response = await req("/media", "POST", form, token);
+  assert.equal(response.status, 200);
+  return response.data;
 }
 const post = {
   title: "图书馆的光",
@@ -627,5 +638,149 @@ test("旧话题库启动后保留系统话题并可重复迁移", async t => {
       assert.equal(topic.creator_id, null);
       assert.equal(topic.title, "收集一束光");
     } finally { db.close(); }
+  }
+});
+
+test("时光胶囊由同一服务器时刻控制，所有检索和媒体入口在到点时解锁", async t => {
+  let currentTime = Date.parse("2026-12-10T03:00:00.000Z");
+  const { req, signup, base } = await fixture(t, { clock: () => currentTime });
+  const author = await signup("capsuleauthor");
+  const reader = await signup("capsulereader");
+  const topic = (await req("/topics", "POST", { title: "未来回忆", description: "胶囊验收" }, author.token)).data;
+  const photo = await uploadPng(req, author.token);
+  const unlockAt = new Date(currentTime + 120000).toISOString();
+  const payload = {
+    title: "封存标题验收专用",
+    body: "封存正文验收专用",
+    tags: ["封存标签验收专用"],
+    topicId: topic.id,
+    mediaIds: [photo.id],
+    unlockAt,
+    requestId: "capsule-create-once",
+    requestRevision: 1,
+  };
+  assert.equal((await req("/posts", "POST", { ...payload, unlockAt: new Date(currentTime).toISOString() }, author.token)).status, 400);
+  const created = (await req("/posts", "POST", payload, author.token)).data;
+  const retry = (await req("/posts", "POST", payload, author.token)).data;
+  assert.equal(retry.id, created.id);
+  assert.equal(created.sealed, true);
+  assert.equal(created.locked, true);
+  assert.equal(created.isCapsule, true);
+  assert.equal(created.unlockAt, unlockAt);
+  assert.equal(created.unlock_at, unlockAt);
+  assert.equal(created.serverTime, new Date(currentTime).toISOString());
+  assert.equal(created.title, "");
+  assert.equal(created.body, "");
+  assert.deepEqual(created.media, []);
+
+  const detail = await req(`/posts/${created.id}`, "GET", null, reader.token);
+  assert.equal(detail.data.sealed, true);
+  assert.equal(detail.data.title, "");
+  assert.equal(detail.data.body, "");
+  assert.deepEqual(detail.data.tags, []);
+  assert.deepEqual(detail.data.media, []);
+  const mine = await req("/me/posts", "GET", null, author.token);
+  assert.equal(mine.data.items.find(item => item.id === created.id).title, "");
+  assert.equal((await req(`/posts/${created.id}`, "PUT", payload, author.token)).status, 409);
+  assert.equal((await req(`/posts/${created.id}/comments`, "GET", null, reader.token)).status, 404);
+  assert.equal((await req(`/posts/${created.id}/comments`, "POST", { body: "封存期留言" }, reader.token)).status, 404);
+  assert.equal((await req(`/posts/${created.id}/rating`, "PUT", { score: 5 }, reader.token)).status, 404);
+  assert.equal((await req(`/posts/${created.id}/media/${photo.id}/notes`, "GET", null, reader.token)).status, 404);
+  assert.equal((await req(`/posts?q=${encodeURIComponent(payload.body)}`)).data.total, 0);
+  assert.equal((await req(`/posts?tag=${encodeURIComponent(payload.tags[0])}`)).data.total, 0);
+  assert.equal((await req(`/posts?topic=${topic.id}`)).data.total, 0);
+  assert.equal((await req(`/topics/${topic.id}`)).data.postCount, 0);
+  assert.equal((await req(`/topics/${topic.id}/posts`)).data.items.length, 0);
+  assert.equal((await req("/tags")).data.some(item => item.name === payload.tags[0]), false);
+  assert.equal((await fetch(base + photo.url)).status, 404);
+  assert.equal((await fetch(base + photo.url, { method: "HEAD" })).status, 404);
+  assert.equal((await fetch(base + photo.url, { headers: { Range: "bytes=0-5" } })).status, 404);
+
+  currentTime = Date.parse(unlockAt) - 1;
+  assert.equal((await req(`/posts/${created.id}`)).data.sealed, true);
+  currentTime = Date.parse(unlockAt);
+  const opened = (await req(`/posts/${created.id}`)).data;
+  assert.equal(opened.sealed, false);
+  assert.equal(opened.locked, false);
+  assert.equal(opened.serverTime, unlockAt);
+  assert.equal(opened.title, payload.title);
+  assert.equal(opened.body, payload.body);
+  assert.deepEqual(opened.tags, payload.tags);
+  assert.equal(opened.media[0].url, photo.url);
+  currentTime += 1;
+  assert.equal((await req(`/posts/${created.id}`)).data.body, payload.body);
+  assert.equal((await req(`/posts?topic=${topic.id}`)).data.total, 1);
+  assert.equal((await req(`/topics/${topic.id}`)).data.postCount, 1);
+  assert.equal((await req(`/topics/${topic.id}/posts`)).data.items[0].body, payload.body);
+  assert.equal((await fetch(base + photo.url)).status, 200);
+
+  const ordinary = (await req("/posts", "POST", { ...post, tags: ["普通动态即时可读"] }, author.token)).data;
+  assert.equal(ordinary.sealed, false);
+  assert.equal(ordinary.isCapsule, false);
+  assert.equal((await req(`/posts/${ordinary.id}`)).data.body, post.body);
+});
+
+test("已下架、删除或禁用作者的胶囊到期后仍不在公开或管理预览中泄露", async t => {
+  let currentTime = Date.parse("2026-12-10T03:00:00.000Z");
+  const { req, signup, db, base } = await fixture(t, { clock: () => currentTime });
+  const author = await signup("capsuleowner");
+  const reader = await signup("capsulereader");
+  const admin = await signup("capsuleadmin");
+  db.prepare("UPDATE users SET role='ADMIN' WHERE id=?").run(admin.user.id);
+  const unlockAt = new Date(currentTime + 60000).toISOString();
+  const makeCapsule = async (label) => {
+    const photo = await uploadPng(req, author.token);
+    const payload = {
+      title: `${label}-title-secret`,
+      body: `${label}-body-secret`,
+      tags: [`${label[0]}-tag-secret`],
+      mediaIds: [photo.id],
+      unlockAt,
+    };
+    const response = await req("/posts", "POST", payload, author.token);
+    assert.equal(response.status, 200, JSON.stringify(response));
+    const created = response.data;
+    return { ...created, payload, photo };
+  };
+  const hidden = await makeCapsule("hidden-capsule");
+  const deleted = await makeCapsule("deleted-capsule");
+  const disabled = await makeCapsule("disabled-capsule");
+  const sealedPreview = (await req(`/admin/posts?id=${hidden.id}`, "GET", null, admin.token)).data.items[0];
+  assert.equal(sealedPreview.title, "");
+  assert.equal(sealedPreview.body, "");
+  assert.deepEqual(sealedPreview.media, []);
+  const hideResponse = await req(`/admin/posts/${hidden.id}`, "PATCH", { status: "HIDDEN" }, admin.token);
+  assert.equal(hideResponse.status, 200, JSON.stringify({ hidden, hideResponse }));
+  assert.equal((await req(`/posts/${deleted.id}`, "DELETE", null, author.token)).status, 200);
+  assert.equal((await req(`/admin/users/${author.user.id}`, "PATCH", { status: "DISABLED" }, admin.token)).status, 200);
+  currentTime = Date.parse(unlockAt);
+  for (const item of [hidden, deleted, disabled]) {
+    assert.equal((await req(`/posts/${item.id}`, "GET", null, reader.token)).status, 404);
+    assert.equal((await fetch(base + item.photo.url)).status, 404);
+    const listed = await req(`/admin/posts?id=${item.id}`, "GET", null, admin.token);
+    assert.equal(listed.status, 200);
+    const preview = listed.data.items[0];
+    assert.ok(preview);
+    assert.equal(preview.title, "");
+    assert.equal(preview.body, "");
+    assert.deepEqual(preview.tags, []);
+    assert.deepEqual(preview.media, []);
+    const serialized = JSON.stringify(preview);
+    for (const secret of [item.payload.title, item.payload.body, item.payload.tags[0], item.photo.url])
+      assert.equal(serialized.includes(secret), false);
+  }
+});
+
+test("旧数据库启动会补齐胶囊字段且普通旧动态仍立即可读", async t => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "moment-capsule-migration-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const first = createApp({ directory });
+  first.db.exec("ALTER TABLE posts DROP COLUMN unlock_at");
+  first.db.close();
+  const reopened = createApp({ directory });
+  try {
+    assert.ok(reopened.db.prepare("PRAGMA table_info(posts)").all().some(column => column.name === "unlock_at"));
+  } finally {
+    reopened.db.close();
   }
 });
