@@ -10,7 +10,7 @@
     "dev": "node server/index.js",
     "web": "vite --host 127.0.0.1",
     "build": "vite build",
-    "test": "node --test server/*.test.js",
+    "test": "node --test server/*.test.js miniprogram/tests/*.test.js",
     "demo:photos": "node server/seed-photos.js"
   },
   "dependencies": {
