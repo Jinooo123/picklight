@@ -35,6 +35,9 @@ export function createApp({
   const one = (q, ...p) => db.prepare(q).get(...p),
     all = (q, ...p) => db.prepare(q).all(...p),
     run = (q, ...p) => db.prepare(q).run(...p);
+  if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id")) {
+    db.exec("ALTER TABLE topics ADD COLUMN creator_id INTEGER REFERENCES users(id)");
+  }
   const app = express();
   app.use(express.json({ limit: "256kb" }));
   app.use((req, res, next) => {
@@ -344,14 +347,45 @@ export function createApp({
   app.get("/api/me/posts", auth, (req, res) =>
     ok(res, listing(req, false, true)),
   );
-  app.get("/api/topics", (req, res) =>
-    ok(
-      res,
-      all(
-        "SELECT t.*,(SELECT count(*) FROM posts p JOIN users u ON u.id=p.user_id WHERE p.topic_id=t.id AND p.status='PUBLISHED' AND u.status='ACTIVE') postCount FROM topics t ORDER BY id",
-      ),
-    ),
-  );
+  const publicTopicPosts = `FROM posts p JOIN users u ON u.id=p.user_id
+    WHERE p.status='PUBLISHED' AND u.status='ACTIVE'`;
+  const topicSelect = `SELECT t.*, creator.nickname AS creatorName,
+    (SELECT count(*) ${publicTopicPosts} AND p.topic_id=t.id) AS postCount
+    FROM topics t LEFT JOIN users creator ON creator.id=t.creator_id`;
+  function getTopic(id) {
+    const topic = one(topicSelect + " WHERE t.id=?", id);
+    if (!topic) fail(404, "话题不存在");
+    return topic;
+  }
+  app.get("/api/topics", (req, res) => ok(res, all(topicSelect + " ORDER BY t.id")));
+  app.post("/api/topics", auth, (req, res) => {
+    const title = text(req.body?.title, 60);
+    const description = text(req.body?.description, 300);
+    const created = run("INSERT INTO topics(title,description,creator_id) VALUES(?,?,?)",
+      title, description, req.user.id);
+    ok(res, getTopic(Number(created.lastInsertRowid)));
+  });
+  app.get("/api/topics/:id", (req, res) => ok(res, getTopic(req.params.id)));
+  app.get("/api/topics/:id/posts", (req, res) => {
+    const topic = getTopic(req.params.id);
+    const [, size] = page(req);
+    let boundary = "";
+    const params = [topic.id];
+    if (req.query.before !== undefined) {
+      const parts = String(req.query.before).split("~");
+      const [time, id] = parts;
+      if (parts.length !== 2 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(time)
+        || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))
+        fail(400, "翻页位置无效");
+      boundary = " AND (p.created_at,p.id) < (?,?)";
+      params.push(time, Number(id));
+    }
+    const rows = all(`SELECT p.* ${publicTopicPosts} AND p.topic_id=? ${boundary}
+      ORDER BY p.created_at DESC,p.id DESC LIMIT ?`, ...params, size + 1);
+    const items = rows.slice(0, size).map(row => mapped(row));
+    const last = items.at(-1);
+    ok(res, { topic, items, nextCursor: rows.length > size ? last.created_at + "~" + last.id : null });
+  });
   app.get("/api/tags", (req, res) =>
     ok(
       res,
@@ -430,7 +464,7 @@ export function createApp({
     }
     res.sendFile(path.join(uploads, req.params.name));
   });
-  function save(req, id) {
+  function save(req, id, originalTopic, receipt) {
     const b = req.body,
       title = text(b.title, 60),
       body = b.body ? text(b.body, 2000) : "";
@@ -453,8 +487,9 @@ export function createApp({
     });
     if (files.some((x) => x.type === "video") && files.length !== 1)
       fail(400, "视频不能与其他媒体混发");
-    const topic = b.topicId ? Number(b.topicId) : null;
-    if (topic && !one("SELECT id FROM topics WHERE id=?", topic))
+    const selected = b.topicId === undefined ? originalTopic : b.topicId;
+    const topic = selected == null || selected === "" ? null : Number(selected);
+    if (topic !== null && (!Number.isSafeInteger(topic) || topic < 1 || !one("SELECT id FROM topics WHERE id=?", topic)))
       fail(400, "主题不存在");
     db.exec("BEGIN");
     try {
@@ -484,6 +519,10 @@ export function createApp({
         );
       for (const m of files)
         run("UPDATE media SET post_id=? WHERE id=?", id, m.id);
+      if (receipt) run(
+        "INSERT INTO post_requests(user_id,request_id,post_id,payload_hash) VALUES(?,?,?,?)",
+        req.user.id, receipt.id, id, receipt.hash,
+      );
       db.exec("COMMIT");
     } catch (e) {
       db.exec("ROLLBACK");
@@ -492,14 +531,26 @@ export function createApp({
     return id;
   }
   app.post("/api/posts", auth, (req, res) => {
-    const id = save(req);
+    let receipt;
+    if (req.body?.requestId !== undefined) {
+      const { requestId, title, body, tags, topicId, mediaIds } = req.body;
+      if (typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(requestId))
+        fail(400, "发布请求标识无效");
+      receipt = { id: requestId, hash: digest(JSON.stringify([title, body, tags, topicId, mediaIds])) };
+      const previous = one("SELECT * FROM post_requests WHERE user_id=? AND request_id=?", req.user.id, requestId);
+      if (previous) {
+        if (previous.payload_hash !== receipt.hash) fail(409, "该回忆已发布，请返回话题查看");
+        return ok(res, mapped(visible(previous.post_id), req.user.id));
+      }
+    }
+    const id = save(req, null, null, receipt);
     event(req.user, "POST_CREATE");
     ok(res, mapped(visible(id), req.user.id));
   });
   app.put("/api/posts/:id", auth, (req, res) => {
     const p = visible(req.params.id);
     if (p.user_id !== req.user.id) fail(403, "只能编辑自己的内容");
-    const id = save(req, p.id);
+    const id = save(req, p.id, p.topic_id);
     ok(res, mapped(visible(id), req.user.id));
   });
   app.delete("/api/posts/:id", auth, (req, res) => {

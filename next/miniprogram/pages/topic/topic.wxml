@@ -1,0 +1,22 @@
+<view class="page">
+  <view wx:if="{{topic}}">
+    <view class="heading">{{topic.title}}</view>
+    <view class="body">{{topic.description}}</view>
+    <view class="meta"><text>{{topic.creatorName || '片刻编辑部'}} 发起</text><text>{{topic.postCount}} 条公开回忆</text></view>
+    <button bindtap="add">添加回忆</button>
+  </view>
+  <view wx:for="{{items}}" wx:key="id" class="card">
+    <view class="card-title">{{item.author}}</view>
+    <view class="small">{{item.publishedAt}}</view>
+    <view class="body">{{item.body}}</view>
+    <block wx:for="{{item.media}}" wx:for-item="file" wx:key="id">
+      <image wx:if="{{file.type === 'image'}}" class="cover" src="{{file.url}}" mode="aspectFit" lazy-load />
+      <video wx:else class="cover" src="{{file.url}}" controls />
+    </block>
+    <navigator class="chip" url="/pages/detail/detail?id={{item.id}}">查看片刻详情 ›</navigator>
+  </view>
+  <view wx:if="{{loading}}" class="notice">正在读取回忆…</view>
+  <button wx:elif="{{error}}" class="secondary" bindtap="retry">{{error}} · 点击重试</button>
+  <view wx:elif="{{!items.length}}" class="empty">这里还没有回忆，来留下第一条吧。</view>
+  <button wx:elif="{{nextCursor}}" class="secondary" bindtap="onReachBottom">加载更多回忆</button>
+</view>

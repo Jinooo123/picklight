@@ -1,0 +1,25 @@
+<view class="page">
+  <block wx:if="{{contributing}}">
+    <view class="heading">添加回忆</view>
+    <view class="muted">投稿到「{{topicTitle}}」</view>
+    <view class="field"><view class="label">回忆文字</view>
+      <textarea value="{{body}}" bindinput="input" data-key="body" disabled="{{busy}}" maxlength="2000" placeholder="写下当时的一个瞬间，也可以只发照片" />
+    </view>
+    <view wx:for="{{photos}}" wx:key="path">
+      <image class="cover" src="{{item.path}}" mode="aspectFit" />
+      <button size="mini" class="secondary" data-index="{{index}}" bindtap="remove" disabled="{{busy}}">移除照片</button>
+    </view>
+    <button class="secondary" bindtap="choose" disabled="{{busy || choosing || photos.length >= 9}}">选择照片（{{photos.length}}/9）</button>
+  </block>
+  <block wx:else>
+    <view class="heading">发起共同回忆</view>
+    <view class="field"><view class="label">话题名称</view>
+      <input value="{{title}}" bindinput="input" data-key="title" maxlength="60" disabled="{{busy}}" placeholder="例如：校园运动会" />
+    </view>
+    <view class="field"><view class="label">话题简介</view>
+      <textarea value="{{description}}" bindinput="input" data-key="description" maxlength="300" disabled="{{busy}}" placeholder="邀请大家一起记录什么？" />
+    </view>
+  </block>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <button bindtap="submit" loading="{{busy}}" disabled="{{busy || choosing || saved}}">{{saved ? '已保存' : (contributing ? '发布回忆' : '创建话题')}}</button>
+</view>
