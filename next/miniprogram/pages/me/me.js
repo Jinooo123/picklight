@@ -2,6 +2,7 @@ const a = require("../../api");
 const closedPasswordForm = { passwordOpen: false, oldPassword: "", password: "" };
 Page({
   data: {
+    serviceOrigin: "", serviceError: "",
     user: null,
     items: [],
     page: 0,
@@ -12,6 +13,7 @@ Page({
     changingPassword: false,
   },
   async onShow() {
+    this.setData({ serviceOrigin: getApp().globalData.api || "http://127.0.0.1:8088" });
     this.hidden = false;
     const token = wx.getStorageSync("moment-token") || "";
     const user = token ? wx.getStorageSync("moment-user") || null : null;
@@ -23,6 +25,22 @@ Page({
     this.sessionToken = token;
     this.setData({ user });
     if (user) return this.load();
+  },
+  serviceInput(e) { this.setData({ serviceOrigin: e.detail.value }); },
+  async configureService() {
+    const origin = this.data.serviceOrigin.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(origin)) {
+      this.setData({ serviceError: "请填写服务根地址，例如 http://192.168.1.20:8088" }); return;
+    }
+    if (origin === getApp().globalData.api) return;
+    const answer = await wx.showModal({ title: "切换服务", content: "切换后需要重新登录。手机请填写电脑的局域网地址，并确认服务已允许局域网连接。" });
+    if (!answer.confirm) return;
+    a.clearSession(wx.getStorageSync("moment-token"));
+    wx.setStorageSync("moment-api-origin", origin);
+    getApp().globalData.api = origin;
+    this.setData({ serviceError: "" });
+    await this.onShow();
+    wx.showToast({ title: "服务地址已更新" });
   },
   onHide() {
     this.hidden = true;

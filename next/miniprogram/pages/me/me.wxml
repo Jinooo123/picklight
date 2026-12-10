@@ -1,6 +1,13 @@
 <view class="page">
   <view class="eyebrow">YOUR PERSONAL COLLECTION</view>
   <view class="heading">把日子，慢慢收藏。</view>
+  <view class="card">
+    <view class="label">服务连接</view>
+    <input value="{{serviceOrigin}}" bindinput="serviceInput" placeholder="服务根地址，例如 http://192.168.1.20:8088" />
+    <view class="small">真机填写电脑局域网地址，手机的 127.0.0.1 无法连接电脑。</view>
+    <view wx:if="{{serviceError}}" class="error">{{serviceError}}</view>
+    <button class="secondary" bindtap="configureService">保存服务地址</button>
+  </view>
   <view wx:if="{{user}}">
     <view class="hero">
       <view class="card-title">{{user.nickname}}</view>

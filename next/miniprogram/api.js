@@ -59,13 +59,13 @@ function login() {
   return false;
 }
 function media(m) {
-  const base = app().globalData.api;
-  // 草稿里的预览地址可能已经带有同一账号上一次登录的凭据。
-  let path = m.url.startsWith(base + "/") ? m.url.slice(base.length) : m.url;
-  if (path.startsWith("/uploads/")) {
-    path = path.split("?")[0] + "?token=" + encodeURIComponent(wx.getStorageSync("moment-token") || "");
-  }
-  return { ...m, url: base + path };
+  const base = app().globalData.api.replace(/\/+$/, "");
+  // 数据库存储相对路径；跨模拟器/真机地址切换时丢弃草稿中的旧主机和旧令牌。
+  let path = String(m.url || "");
+  const upload = path.match(/(?:^|https?:\/\/[^/]+)(\/uploads\/[^?#]+)/);
+  if (upload) path = upload[1] + "?token=" + encodeURIComponent(wx.getStorageSync("moment-token") || "");
+  else if (/^https?:\/\//.test(path)) return { ...m, url: path };
+  return { ...m, url: base + (path.startsWith("/") ? path : "/" + path) };
 }
 function post(p) {
   // 与 /posts 的日期筛选一致，使用北京时间自然日。

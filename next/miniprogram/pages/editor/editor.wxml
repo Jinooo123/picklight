@@ -2,7 +2,7 @@
   <view class="notice">{{editCheckError || "正在确认片刻状态…"}}</view>
   <button wx:if="{{editCheckError}}" class="secondary" bindtap="onShow">重新检查</button>
 </view>
-<view wx:else class="page">
+<view wx:else class="page editor-page">
   <view class="eyebrow" wx:if="{{!topicForm}}">CAPTURE THE ORDINARY</view>
   <view class="heading">{{topicForm ? '添加回忆' : (id ? '编辑这个片刻' : '今天，想留下什么？')}}</view>
   <button class="secondary" bindtap="toggleBox" disabled="{{busy || uploading || published}}">本机草稿箱（{{drafts.length}}）</button>
@@ -22,15 +22,38 @@
     <view class="label">此刻的故事</view>
     <textarea value="{{body}}" data-key="body" bindinput="input" maxlength="2000" disabled="{{busy}}" placeholder="不用写得很特别，真实就很好。" />
   </view>
-  <button class="secondary" bindtap="choose" loading="{{uploading}}" disabled="{{busy || uploading || media.length >= 9}}">添加图片 / 视频</button>
-  <view class="notice">JPEG、PNG ≤10MB，MP4 ≤30MB；最多9张图片或1段视频。</view>
-  <view wx:for="{{media}}" wx:key="previewKey">
-    <view wx:if="{{item.status==='missing'}}" class="error">附件已失效，请移除后重新选择图片或视频</view>
-    <image wx:elif="{{item.type === 'image'}}" class="cover" src="{{item.url}}" mode="aspectFit" />
-    <video wx:else class="cover" src="{{item.url}}" controls />
-    <view wx:if="{{item.status==='failed'}}" class="notice">上传失败，发布时会重试</view>
-    <button class="secondary" bindtap="remove" data-index="{{index}}" disabled="{{busy || uploading}}">移除</button>
+  <view class="media-heading">
+    <view><view class="label">图片 / 视频</view><view class="notice media-rule">JPEG、PNG 单张不超过10MB；MP4 不超过30MB。最多9张图片或单独1个视频，不能混发。</view></view>
+    <view class="media-count">{{media.length}} / {{mediaLimit}}</view>
   </view>
+  <view class="media-actions">
+    <button class="secondary compact" bindtap="chooseImages" disabled="{{busy||!canAddImage}}">相册图片</button>
+    <button class="secondary compact" bindtap="takePhoto" disabled="{{busy||!canAddImage}}">相机拍照</button>
+    <button class="secondary compact" bindtap="chooseVideo" disabled="{{busy||!canAddVideo}}">相册视频</button>
+  </view>
+
+  <view class="media-list" wx:if="{{media.length}}">
+    <view class="media-item status-{{item.status}}" wx:for="{{media}}" wx:key="clientId">
+      <view class="media-preview-wrap">
+        <image wx:if="{{item.type === 'image'}}" class="media-preview" src="{{item.previewUrl}}" mode="aspectFill" bindtap="previewImage" data-url="{{item.previewUrl}}"/>
+        <video wx:else class="media-preview" src="{{item.previewUrl}}" controls show-center-play-btn/>
+        <view class="order-badge">{{item.position}}</view>
+        <view class="video-badge" wx:if="{{item.type === 'video'}}">MP4 视频</view>
+      </view>
+      <view class="media-info">
+        <view class="media-state-row"><text class="state-text">{{item.statusText}}</text><text class="progress-text">{{item.progress}}%</text></view>
+        <progress percent="{{item.progress}}" stroke-width="4" activeColor="#c8491b" backgroundColor="#ece6e1"/>
+        <view class="media-error" wx:if="{{item.error}}">{{item.error}}</view>
+        <view class="item-actions">
+          <button wx:if="{{item.status === 'failed'}}" class="mini retry" bindtap="retryUpload" data-client-id="{{item.clientId}}">重试</button>
+          <button wx:if="{{item.status === 'uploading'}}" class="mini secondary" bindtap="cancelUpload" data-client-id="{{item.clientId}}">取消</button>
+          <button class="mini secondary" bindtap="removeMedia" data-client-id="{{item.clientId}}">移除</button>
+        </view>
+      </view>
+    </view>
+  </view>
+  <button wx:if="{{failedCount > 1}}" class="secondary retry-all" bindtap="retryFailed">重试全部失败项（{{failedCount}}）</button>
+
   <view class="field">
     <view class="label">标签</view>
     <input value="{{tags}}" data-key="tags" bindinput="input" disabled="{{busy}}" placeholder="校园，光影（最多5个）" />
@@ -54,5 +77,5 @@
   <button class="secondary" wx:if="{{topicForm && !topicTitle && error}}" bindtap="onShow">重新加载话题</button>
   <button class="secondary" wx:if="{{canDiscardSubmission}}" bindtap="discardSubmission" disabled="{{busy || uploading}}">放弃这次投稿，另写一条</button>
   <button wx:if="{{published}}" bindtap="returnToTopic">返回话题</button>
-  <button wx:else class="save-post" bindtap="save" loading="{{busy}}" disabled="{{busy || uploading || (topicForm && !topicTitle)}}">{{id ? '保存修改' : topicForm ? '发布回忆' : '发布这个片刻'}}</button>
+  <button wx:else class="save-post" bindtap="save" loading="{{busy}}" disabled="{{busy || (topicForm && !topicTitle)}}">{{id ? '保存修改' : topicForm ? '发布回忆' : '发布这个片刻'}}</button>
 </view>
