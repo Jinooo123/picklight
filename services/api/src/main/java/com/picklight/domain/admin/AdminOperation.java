@@ -17,6 +17,9 @@ public class AdminOperation {
     public static final String ACTION_HIDE = "HIDE";
     public static final String ACTION_RESTORE = "RESTORE";
     public static final String ACTION_DELETE = "DELETE";
+    /** 账号专用：禁用与恢复要和「删除」区分开，否则操作记录会读成被删号。 */
+    public static final String ACTION_DISABLE = "DISABLE";
+    public static final String ACTION_ENABLE = "ENABLE";
 
     @TableId(type = IdType.AUTO)
     private Long id;

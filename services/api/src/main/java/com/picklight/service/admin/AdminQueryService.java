@@ -136,12 +136,54 @@ public class AdminQueryService {
         for (AdminDtos.MediaRow media : posts.mediaOf(ids)) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("id", media.getId());
-            item.put("url", base + media.getStorageKey());
+            item.put("url", resolveUrl(base, media.getStorageKey(), media.getMimeType()));
             item.put("mediaType", media.getMimeType() != null && media.getMimeType().startsWith("video/")
                     ? "VIDEO" : "IMAGE");
             grouped.computeIfAbsent(media.getPostId(), key -> new ArrayList<>()).add(item);
         }
         return grouped;
+    }
+
+    /**
+     * 把存储键换成可访问地址。
+     *
+     * <p>演示数据的存储键以 {@code seed/} 开头，本身没有真实文件；这里直接生成一张内联 SVG，
+     * 让审核详情里的「核对原图 → 点开预览」在离线环境也能走通。真实上传的文件键仍按
+     * {@code 媒体基地址 + 存储键} 拼接，行为不变。
+     */
+    private String resolveUrl(String base, String storageKey, String mimeType) {
+        if (storageKey == null || storageKey.isBlank()) {
+            return "";
+        }
+        if (storageKey.startsWith("data:") || storageKey.startsWith("http://") || storageKey.startsWith("https://")) {
+            return storageKey;
+        }
+        if (storageKey.startsWith("seed/") && mimeType != null && mimeType.startsWith("image/")) {
+            return seedImage(storageKey);
+        }
+        if (storageKey.startsWith("seed/")) {
+            // 种子视频没有实际文件，返回空串让前端显示说明，而不是发一个必然 404 的请求
+            return "";
+        }
+        return base + storageKey;
+    }
+
+    private String seedImage(String storageKey) {
+        String[] palette = {
+                "#e8743b", "#2f6f8f", "#6a4c93", "#2a9d8f", "#b56576", "#4a6fa5"
+        };
+        String color = palette[Math.floorMod(storageKey.hashCode(), palette.length)];
+        String label = storageKey.replace("seed/", "").replaceAll("\\.(jpg|jpeg|png|webp)$", "");
+        String svg = "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480'>"
+                + "<rect width='640' height='480' fill='" + color + "'/>"
+                + "<circle cx='520' cy='90' r='60' fill='rgba(255,255,255,0.18)'/>"
+                + "<rect x='0' y='330' width='640' height='150' fill='rgba(0,0,0,0.22)'/>"
+                + "<text x='36' y='392' font-size='40' fill='#ffffff' font-family='sans-serif'>"
+                + "拾光圈 · " + label + "</text>"
+                + "<text x='36' y='432' font-size='22' fill='rgba(255,255,255,0.85)' font-family='sans-serif'>"
+                + "演示原图</text></svg>";
+        return "data:image/svg+xml;base64,"
+                + java.util.Base64.getEncoder().encodeToString(svg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private List<Map<String, Object>> commentListOf(long postId) {

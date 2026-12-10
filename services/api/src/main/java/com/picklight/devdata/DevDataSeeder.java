@@ -32,10 +32,12 @@ import com.picklight.repository.UserMapper;
 /**
  * 开发/演示数据：表和空库时生成 60+ 账号、60+ 动态（其中两条正文相同）、若干评论与评分素材。
  *
- * <p>只在 users 表为空时执行，重启不会重复灌数据。真实环境请用 mysql profile 后手工决定是否保留。
+ * <p>只在 dev profile 且 users 表为空时执行，重启不会重复灌数据。真实环境（mysql profile）
+ * 不会加载本类，避免把演示账号写进线上库。
  * 默认账号：admin/admin123（管理员）、test-user/test1234（普通用户，用于验收禁用与删除）。
  */
 @Component
+@org.springframework.context.annotation.Profile("dev")
 public class DevDataSeeder implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DevDataSeeder.class);

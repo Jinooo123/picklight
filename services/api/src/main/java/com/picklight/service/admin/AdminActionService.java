@@ -87,9 +87,16 @@ public class AdminActionService {
         target.setUpdatedAt(LocalDateTime.now());
         users.updateById(target);
 
-        String action = "ACTIVE".equals(status) ? AdminOperation.ACTION_RESTORE : AdminOperation.ACTION_DELETE;
-        String reason = "ACTIVE".equals(status) ? "恢复账号"
-                : ("DISABLED".equals(status) ? "禁用账号" : "逻辑删除账号");
+        String action = switch (status) {
+            case "ACTIVE" -> AdminOperation.ACTION_ENABLE;
+            case "DISABLED" -> AdminOperation.ACTION_DISABLE;
+            default -> AdminOperation.ACTION_DELETE;
+        };
+        String reason = switch (status) {
+            case "ACTIVE" -> "恢复账号";
+            case "DISABLED" -> "禁用账号";
+            default -> "逻辑删除账号";
+        };
         record(AdminOperation.TARGET_USER, userId, action, reason, operator);
 
         Map<String, Object> result = new LinkedHashMap<>();
