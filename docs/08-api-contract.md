@@ -173,6 +173,12 @@
 
 当前 `next/` 下的 Web 和微信小程序共用 `/api` 服务。动态列表支持按北京时间日期和多个标签取交集。客户端可用 `orderVersion` 检查跨页顺序，按最新发布时间续页时用 `snapshotMaxId` 保持本轮浏览范围。评论续页也支持版本校验，评分和评论写入分别用 `sequence` 和 `requestId` 处理重试。参数及返回示例见 [双端接口说明](../next/docs/api.md)。
 
+照片留言也从 `POST /api/posts/:id/comments` 创建，附带图片 ID `mediaId` 和相对照片左上角的比例坐标 `x`、`y`。首次提交和原样重试均返回同一条有效照片留言的 `data.id`。两端通过 `GET /api/posts/:id/media/:mediaId/notes` 读取这张照片的有效留言，动态评论列表保留这三个字段供跳回原图定位。
+
+共同回忆投稿沿用作品的 `topicId`。封存作品返回 `sealed: true` 和 `unlockAt`，到期前媒体、评论和照片留言读写均按不可见处理。客户端重新读取作品后依据服务端的 `sealed` 展示内容。字段和响应约定见 [双端接口说明](../next/docs/api.md)。
+
+双端创建普通作品或话题投稿时可传 `requestId`。同一作者用原标识重试时只创建一条作品，响应遵循作品当前可见性。双端用 `requestRevision` 标记尚未确认的投稿修订，修改内容后递增并更新同一作品。迟到的旧版本和同版本不同内容返回 409。仅传 `requestId` 的旧客户端仍可按原内容重试。
+
 ## 8. 账号
 
 ### 8.1 `POST /auth/register`
@@ -555,3 +561,7 @@
 | 服务端 |  |  | 待确认 |
 | 微信小程序 |  |  | 待确认 |
 | 管理 Web |  |  | 待确认 |
+
+## 15. 共同回忆（T-123，next 实现）
+
+小程序沿用动态与媒体接口投稿。创建话题使用 `POST /api/topics`，必填字段为 `title` 与 `description`。作品页读取 `GET /api/topics/:id/posts`，沿用响应中的 `nextCursor` 作为下一次请求的 `before`。作者删除或管理员下架后，公开作品与话题计数同步更新。字段、权限及重试规则见 [片刻 API](../next/docs/api.md)，双账号演示见 [共同回忆验收](../next/docs/共同回忆验收.md)。

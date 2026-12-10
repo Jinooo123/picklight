@@ -1,29 +1,58 @@
-<view class="page">
-  <view class="eyebrow">CAPTURE THE ORDINARY</view>
-  <view class="heading">{{id ? '编辑这个片刻' : '今天，想留下什么？'}}</view>
-  <button class="secondary" bindtap="toggleBox" disabled="{{busy || uploading}}">本机草稿箱（{{drafts.length}}）</button>
+<view wx:if="{{checkingEdit}}" class="page" aria-live="polite">
+  <view class="notice">{{editCheckError || "正在确认片刻状态…"}}</view>
+  <button wx:if="{{editCheckError}}" class="secondary" bindtap="onShow">重新检查</button>
+</view>
+<view wx:else class="page">
+  <view class="eyebrow" wx:if="{{!topicForm}}">CAPTURE THE ORDINARY</view>
+  <view class="heading">{{topicForm ? '添加回忆' : (id ? '编辑这个片刻' : '今天，想留下什么？')}}</view>
+  <button class="secondary" bindtap="toggleBox" disabled="{{busy || uploading || published}}">本机草稿箱（{{drafts.length}}）</button>
   <view wx:if="{{boxOpen}}" class="card">
     <view wx:if="{{!drafts.length}}" class="notice">写下内容后会自动保存到当前账号。</view>
     <view wx:for="{{drafts}}" wx:key="key" class="row">
-      <button class="secondary" bindtap="restore" data-key="{{item.key}}">{{item.label}}</button>
-      <button size="mini" class="danger" bindtap="deleteDraft" data-key="{{item.key}}">删除</button>
+      <button class="secondary" bindtap="restore" data-key="{{item.key}}" disabled="{{busy || uploading}}">{{item.label}}</button>
+      <button size="mini" class="danger" bindtap="deleteDraft" data-key="{{item.key}}" disabled="{{busy || uploading}}">删除</button>
     </view>
-    <button bindtap="newDraft">写另一篇</button>
+    <button bindtap="newDraft" disabled="{{busy || uploading}}">写另一篇</button>
   </view>
-  <view class="field"><view class="label">给片刻起个名字</view><input value="{{title}}" disabled="{{busy}}" data-key="title" bindinput="input" maxlength="60" placeholder="下课以后，去看一场日落"/></view>
-  <view class="field"><view class="label">此刻的故事</view><textarea value="{{body}}" disabled="{{busy}}" data-key="body" bindinput="input" maxlength="2000" placeholder="不用写得很特别，真实就很好。"/></view>
-  <button class="secondary" bindtap="choose" loading="{{uploading}}" disabled="{{busy || uploading || media.length>=9}}">添加图片 / 视频</button>
+  <view class="field">
+    <view class="label">给片刻起个名字</view>
+    <input value="{{title}}" data-key="title" bindinput="input" maxlength="60" disabled="{{busy}}" placeholder="{{topicForm ? '选填，默认使用话题名称' : '下课以后，去看一场日落'}}" />
+  </view>
+  <view class="field">
+    <view class="label">此刻的故事</view>
+    <textarea value="{{body}}" data-key="body" bindinput="input" maxlength="2000" disabled="{{busy}}" placeholder="不用写得很特别，真实就很好。" />
+  </view>
+  <button class="secondary" bindtap="choose" loading="{{uploading}}" disabled="{{busy || uploading || media.length >= 9}}">添加图片 / 视频</button>
   <view class="notice">JPEG、PNG ≤10MB，MP4 ≤30MB；最多9张图片或1段视频。</view>
   <view wx:for="{{media}}" wx:key="previewKey">
     <view wx:if="{{item.status==='missing'}}" class="error">附件已失效，请移除后重新选择图片或视频</view>
-    <image wx:elif="{{item.type==='image'}}" class="cover" src="{{item.url}}" mode="aspectFit"/>
-    <video wx:else class="cover" src="{{item.url}}" controls/>
+    <image wx:elif="{{item.type === 'image'}}" class="cover" src="{{item.url}}" mode="aspectFit" />
+    <video wx:else class="cover" src="{{item.url}}" controls />
     <view wx:if="{{item.status==='failed'}}" class="notice">上传失败，发布时会重试</view>
     <button class="secondary" bindtap="remove" data-index="{{index}}" disabled="{{busy || uploading}}">移除</button>
   </view>
-  <view class="field"><view class="label">标签</view><input value="{{tags}}" disabled="{{busy}}" data-key="tags" bindinput="input" placeholder="校园，光影（最多5个）"/></view>
-  <view class="field"><view class="label">参与主题</view><picker range="{{topics}}" range-key="title" value="{{topicIndex}}" bindchange="topic" disabled="{{busy}}">{{topicId && !topicIndex ? '已保存的话题' : topics[topicIndex].title}}</picker></view>
-  <view class="notice" wx:if="{{opensAt}}">草稿开启时间：{{opensAt}}</view>
+  <view class="field">
+    <view class="label">标签</view>
+    <input value="{{tags}}" data-key="tags" bindinput="input" disabled="{{busy}}" placeholder="校园，光影（最多5个）" />
+  </view>
+  <view class="field">
+    <view class="label">参与主题</view>
+    <text wx:if="{{topicForm}}">{{topicTitle || '正在读取话题…'}}</text>
+    <picker wx:else range="{{topics}}" range-key="title" value="{{topicIndex}}" bindchange="topic" disabled="{{busy}}">{{topics[topicIndex].title}}</picker>
+  </view>
+  <view class="field">
+    <label>时光胶囊 <switch class="capsule-toggle" checked="{{capsule}}" bindchange="setCapsule" disabled="{{busy}}" /></label>
+    <block wx:if="{{capsule}}">
+      <view class="label">开启时间（本地时间）</view>
+      <view class="row">
+        <picker class="unlock-date" mode="date" value="{{unlockDate}}" bindchange="input" data-key="unlockDate" disabled="{{busy}}">{{unlockDate}}</picker>
+        <picker class="unlock-time" mode="time" value="{{unlockTime}}" bindchange="input" data-key="unlockTime" disabled="{{busy}}">{{unlockTime}}</picker>
+      </view>
+    </block>
+  </view>
   <view class="error" wx:if="{{error}}">{{error}}</view>
-  <button bindtap="save" loading="{{busy}}" disabled="{{busy || uploading}}">{{id?'保存修改':'发布这个片刻'}}</button>
+  <button class="secondary" wx:if="{{topicForm && !topicTitle && error}}" bindtap="onShow">重新加载话题</button>
+  <button class="secondary" wx:if="{{canDiscardSubmission}}" bindtap="discardSubmission" disabled="{{busy || uploading}}">放弃这次投稿，另写一条</button>
+  <button wx:if="{{published}}" bindtap="returnToTopic">返回话题</button>
+  <button wx:else class="save-post" bindtap="save" loading="{{busy}}" disabled="{{busy || uploading || (topicForm && !topicTitle)}}">{{id ? '保存修改' : topicForm ? '发布回忆' : '发布这个片刻'}}</button>
 </view>

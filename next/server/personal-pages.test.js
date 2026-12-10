@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.js";
 import vm from "node:vm";
+import { randomBytes } from "node:crypto";
 
 // Exercise the same page lifecycle and event handlers used by WXML, with isolated device storage.
 function device() {
@@ -17,6 +18,8 @@ function device() {
     getFileSystemManager: () => ({ accessSync: p => { if (!h.files.has(p)) throw Error("ENOENT"); } }),
     switchTab: o => h.navigation.push(o.url), navigateTo: o => h.navigation.push(o.url),
     pageScrollTo: o => { h.scroll = o.scrollTop; }, showToast() {},
+    redirectTo: o => h.navigation.push(o.url),
+    getRandomValues: async ({ length }) => ({ randomValues: Uint8Array.from(randomBytes(length)).buffer }),
     showModal: async () => ({ confirm: h.confirm }),
   };
   const api = {
@@ -30,21 +33,26 @@ function device() {
         const p = Number(new URL(url, "http://localhost").searchParams.get("page"));
         return { items: h.posts.slice((p-1)*10, p*10), total: h.posts.length };
       }
+      if (url.startsWith("/posts/") && !method) {
+        return { id: 17, user_id: 1, title: "照片", body: "记下今天", tags: [], media: [], topic_id: 12 };
+      }
       if (method === "DELETE") h.posts = h.posts.filter(p => url !== "/posts/" + p.id);
       return { user: { id: 3 }, token: "new-account" };
     },
   };
   function run(file, context) {
     vm.runInNewContext(readFileSync(new URL("../miniprogram/" + file, import.meta.url), "utf8"),
-      { wx, getApp: () => app, ...context });
+      { wx, getApp: () => app, getCurrentPages: () => [], ...context });
   }
   const module = { exports: {} };
   run("drafts.js", { module });
   h.box = module.exports;
+  const editorModule = { exports: {} };
+  run("pages/editor/form.js", { module: editorModule, require: path => path.endsWith("drafts") ? h.box : api });
   h.page = name => {
     let page;
     run("pages/" + name + "/" + name + ".js", {
-      require: path => path.endsWith("drafts") ? h.box : api,
+      require: path => path.endsWith("/form") ? editorModule.exports : api,
       Page: p => { page = p; },
     });
     page.setData = (v, callback) => { Object.assign(page.data, v); callback?.(); };
@@ -107,14 +115,13 @@ test("两篇草稿跨重启、账号隔离、断网保留和单篇清理", async
 test("编辑草稿保留作品 ID、开启时间和失效附件，恢复后以 PUT 更新", async () => {
   const h = device(); h.account(1);
   const p = h.page("editor");
-  h.app.globalData.edit = { user_id: 1, id: 17, title: "照片", body: "记下今天",
-    tags: [], media: [], topic_id: 12, opens_at: "2026-12-25T04:00:00Z" };
+  h.app.globalData.edit = { id: 17 };
   await p.onShow();
   p.setData({ media: [{ localPath: "wxfile://absent", type: "image", status: "failed" }] });
   type(p, "tags", "新标签");
   const key = p.data.activeKey;
-  p.newDraft(); p.restore(event({ key }));
-  assert.equal(p.data.opensAt, "2026-12-25T04:00:00Z");
+  p.newDraft(); await p.restore(event({ key }));
+  assert.equal(p.data.id, 17);
   assert.match(p.data.error, /重新选择图片/);
   await p.save();
   assert.ok(!h.requests.some(r => r.method === "PUT"));
@@ -123,6 +130,39 @@ test("编辑草稿保留作品 ID、开启时间和失效附件，恢复后以 P
   assert.equal(h.requests.at(-1).url, "/posts/17");
   assert.equal(h.requests.at(-1).method, "PUT");
   assert.equal(h.navigation.at(-1), "/pages/me/me");
+});
+
+test("话题草稿恢复时保留开启时间和请求编号，重试后返回话题", async () => {
+  const h = device();
+  h.account(1);
+  let p = h.page("topic-editor");
+  p.onLoad({ topicId: "12" });
+  await p.onShow();
+  type(p, "body", "一段共同回忆");
+  p.setCapsule(event({}, true));
+  type(p, "unlockDate", "2099-08-12");
+  type(p, "unlockTime", "15:25");
+  h.online = false;
+  await p.save();
+  const record = h.box.list(1)[0];
+  assert.equal(record.topicId, 12);
+  assert.ok(record.createAttempt.id);
+  p.onUnload();
+  p = h.page("topic-editor");
+  p.onLoad({ topicId: "12" });
+  h.online = true;
+  await p.onShow();
+  await p.restore(event({ key: record.key }));
+  assert.equal(p.data.capsule, true);
+  assert.equal(p.data.unlockDate, "2099-08-12");
+  assert.equal(p.data.unlockTime, "15:25");
+  await p.save();
+  assert.equal(h.requests.at(-1).data.requestId, record.createAttempt.id);
+  assert.equal(h.requests.at(-1).data.unlockAt, new Date(2099, 7, 12, 15, 25).toISOString());
+  assert.equal(h.requests.at(-1).data.topicId, 12);
+  assert.equal(h.box.list(1).length, 0);
+  p.onRouteDone();
+  assert.equal(h.navigation.at(-1), "/pages/topic/topic?id=12");
 });
 
 test("个人页回到已加载的第二页，编辑和删除后保持位置", async () => {
@@ -134,6 +174,7 @@ test("个人页回到已加载的第二页，编辑和删除后保持位置", as
   assert.equal(h.navigation.at(-1), "/pages/detail/detail?id=12");
   p.edit(event({ id: 12 }));
   assert.equal(h.app.globalData.edit.id, 12);
+  p.onHide();
   h.posts[11] = { ...h.posts[11], title: "更新" };
   await p.onShow();
   assert.equal(p.data.items[11].title, "更新"); assert.equal(h.scroll, 800);

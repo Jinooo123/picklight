@@ -14,10 +14,11 @@ function attachment(m) {
   return { id: id || null, type, url, localPath: localPath || "", status: id ? "uploaded" : status || "pending" };
 }
 
-function save(userId, key, form) {
+function save(userId, key, form, createAttempt) {
   const record = {
     key, id: form.id, title: form.title, body: form.body, tags: form.tags,
-    topicId: form.topicId, opensAt: form.opensAt || null,
+    topicId: form.topicId, capsule: form.capsule,
+    unlockDate: form.unlockDate, unlockTime: form.unlockTime, createAttempt,
     media: form.media.map(attachment),
   };
   const others = list(userId).filter(item => item.key !== key);

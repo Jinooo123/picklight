@@ -1,0 +1,109 @@
+<view wx:if="{{photos.length && media.length}}" class="photo-notes">
+  <view class="photo-toolbar">
+    <view class="photo-heading"><text class="photo-title" aria-role="heading">照片留言</text>
+      <text wx:if="{{photos.length > 1}}" class="photo-index" aria-label="第{{index + 1}}张，共{{photos.length}}张">{{index + 1}} / {{photos.length}}</text>
+    </view>
+    <button class="control link photo-back" bindtap="close" disabled="{{saving}}"><text class="chevron left" aria-hidden="true"></text>{{returnToComment ? '返回评论' : '返回详情'}}</button>
+  </view>
+  <view class="photo-frame">
+    <view class="photo-stage">
+      <block wx:for="{{photos}}" wx:key="id">
+        <image wx:if="{{item.id === mediaId && !imageError}}" class="photo-image" src="{{item.url}}" mode="aspectFit"
+          data-id="{{item.id}}" bindload="imageLoaded" binderror="imageFailed" />
+      </block>
+      <button wx:if="{{imageError}}" class="control image-error" bindtap="retryImage">重新加载照片</button>
+      <view wx:if="{{bounds}}" class="photo-surface {{picking ? 'picking' : ''}}"
+        style="width:{{bounds.width}}px;height:{{bounds.height}}px" catchtap="tapPhoto" catchlongpress="startNote">
+        <block wx:if="{{markersVisible}}">
+          <button wx:for="{{markers}}" wx:key="id" class="control photo-marker {{selected && selected.x === item.x && selected.y === item.y ? 'active' : ''}}"
+            style="left:{{item.x * 100}}%;top:{{item.y * 100}}%" data-id="{{selected && selected.x === item.x && selected.y === item.y ? selectedId : item.id}}"
+            catchtap="selectNote" hover-class="none" aria-label="{{item.count > 1 ? '同一位置有 ' + item.count + ' 条留言，点击查看' : '标记' + item.number + '，查看' + item.author + '的留言'}}"><view class="marker-ring" aria-hidden="true"></view></button>
+        </block>
+        <view wx:if="{{draft && !loading && !error}}" class="draft-marker" style="left:{{draft.x * 100}}%;top:{{draft.y * 100}}%" aria-hidden="true"></view>
+        <view wx:for="{{pulses}}" wx:key="key" class="point-pulse" aria-hidden="true"
+          style="left:{{item.x * 100}}%;top:{{item.y * 100}}%"></view>
+      </view>
+    </view>
+    <view class="marker-bar">
+      <view class="frame-actions">
+        <button class="control full-image" bindtap="fullImage" disabled="{{saving}}" aria-label="查看原图">查看原图</button>
+        <button wx:if="{{notes.length && !imageError}}" class="control marker-toggle" bindtap="toggleMarkers" aria-label="{{markersVisible ? '隐藏照片标记' : '显示照片标记'}}">
+          {{markersVisible ? '隐藏标记' : '显示标记'}}
+        </button>
+      </view>
+      <view wx:if="{{notes.length && !imageError && !picking && !draft}}" class="note-pager">
+        <button class="control" data-step="-1" bindtap="stepNote" aria-label="上一条照片留言" disabled="{{notes.length === 1 && selectedPosition}}"><text class="chevron left" aria-hidden="true"></text></button>
+        <text class="pager-position">{{selectedPosition ? '第 ' + selectedPosition + ' / ' + notes.length + ' 条' : notes.length + ' 条留言'}}</text>
+        <button class="control" data-step="1" bindtap="stepNote" aria-label="下一条照片留言" disabled="{{notes.length === 1 && selectedPosition}}"><text class="chevron" aria-hidden="true"></text></button>
+      </view>
+    </view>
+  </view>
+  <view wx:if="{{selected && !picking}}" class="selected-note">
+    <text class="number">{{selectedNumber}}</text>
+    <view class="note-copy">
+      <view wx:for="{{[selected]}}" wx:key="id" wx:for-item="note" class="reading-copy">
+        <view class="note-byline"><text class="author">{{note.author}}</text>
+          <text wx:if="{{savedId === note.id}}" class="saved-label">✓ 留言已保存</text>
+        </view>
+        <view class="body">{{note.body}}</view>
+      </view>
+      <view wx:if="{{pointMembers.length > 1}}" class="point-notes">
+        <text class="point-label">同一位置 · {{pointMembers.length}} 条留言</text>
+        <scroll-view class="point-members" scroll-x scroll-into-view="point-note-{{selectedId}}">
+          <button wx:for="{{pointMembers}}" wx:key="id" id="point-note-{{item.id}}" data-id="{{item.id}}"
+            class="control point-member {{item.id === selectedId ? 'current' : ''}}" bindtap="selectNote"
+            aria-label="阅读第 {{item.number}} 号留言" aria-role="radio" aria-checked="{{item.id === selectedId}}">#{{item.number}}</button>
+        </scroll-view>
+      </view>
+      <button wx:if="{{!draft}}" class="control same-point" bindtap="composeAtSelected" disabled="{{saving || loading || !bounds || error || writeState}}">在此留言</button>
+    </view>
+  </view>
+  <view class="photo-controls">
+    <button class="control place-note" bindtap="togglePicking" disabled="{{!bounds || loading || saving || error || writeState}}">{{picking ? '取消选点' : draft ? '重新选点' : '选点留言'}}</button>
+    <view wx:if="{{photos.length > 1}}" class="photo-switch">
+      <button class="control link photo-prev" bindtap="move" data-step="-1" disabled="{{index === 0 || saving}}"><text class="chevron left" aria-hidden="true"></text>上一张</button>
+      <button class="control link photo-next" bindtap="move" data-step="1" disabled="{{index + 1 === photos.length || saving}}">下一张<text class="chevron" aria-hidden="true"></text></button>
+    </view>
+  </view>
+  <view wx:if="{{picking}}" class="pick-hint">轻触照片选择留言位置</view>
+  <view wx:elif="{{!selected && !draft && bounds && !loading && !error}}" class="gesture-hint">也可以长按照片直接留言。</view>
+  <view wx:if="{{draft && !picking && !loading && !error}}" class="note-compose">
+    <textarea class="note-input" value="{{body}}" bindinput="input" bindblur="blurInput" maxlength="-1" focus="{{focusInput}}"
+      disabled="{{saving || !!writeState}}" placeholder="在这个位置留一句话…" aria-label="照片留言" />
+    <view wx:if="{{writeError}}" class="note-error">{{writeError}}</view>
+    <view class="compose-controls">
+      <text class="character-count {{bodyLength > 500 ? 'note-error' : ''}}">{{bodyLength}} / 500 字</text>
+      <button class="control link" bindtap="cancel" disabled="{{saving}}">{{writeState ? '放弃这条，另写' : '取消'}}</button>
+      <button wx:if="{{writeState !== 'ended'}}" class="control note-save" bindtap="save" loading="{{saving}}" disabled="{{saving || !bodyLength || bodyLength > 500}}">{{writeState === 'unconfirmed' ? '重新确认' : '保存留言'}}</button>
+    </view>
+  </view>
+  <view class="notes-heading" aria-role="heading">本图留言 <text class="note-count">{{query || mine ? notes.length + ' / ' + totalNotes : totalNotes}}</text></view>
+  <view wx:if="{{totalNotes}}" class="note-filters">
+    <view class="search-field">
+      <icon type="search" size="15" color="#66736a" aria-hidden="true" />
+      <input class="note-search" type="text" value="{{query}}" placeholder="#编号 或关键词" aria-label="搜索作者、留言或编号"
+      maxlength="-1" confirm-type="search" bindinput="searchNotes" />
+    </view>
+    <view class="filter-controls">
+      <button wx:if="{{userId}}" class="control mine-filter {{mine ? 'filter-on' : ''}}" bindtap="toggleMine"
+        aria-role="checkbox" aria-checked="{{mine}}">只看我的</button>
+      <button class="control note-sort" bindtap="toggleSort" aria-label="{{oldest ? '最早在前，切换为最新在前' : '最新在前，切换为最早在前'}}">{{oldest ? '最早在前' : '最新在前'}}</button>
+      <button wx:if="{{mine || query}}" class="control link reset-filters" bindtap="clearFilters">清除筛选</button>
+    </view>
+  </view>
+  <view wx:if="{{error}}" class="note-error"><text wx:if="{{savedId}}">留言已保存。</text>{{error}} <button class="control link" bindtap="retry">重试</button></view>
+  <view wx:elif="{{loading}}" class="list-state">正在加载留言…</view>
+  <view wx:elif="{{!totalNotes}}" class="list-state">这张照片还没有留言。</view>
+  <view wx:elif="{{!notes.length}}" class="empty-results">没有符合条件的留言</view>
+  <view wx:for="{{notes}}" wx:key="id" class="note-row {{selectedId === item.id ? 'selected-row' : ''}}"
+    data-id="{{item.id}}" data-locate="true" bindtap="selectNote" hover-class="note-pressed" aria-role="button">
+    <text class="number">{{item.number}}</text>
+    <view class="note-copy">
+      <view class="note-byline"><text class="author">{{item.author}}</text>
+        <button wx:if="{{item.user_id === userId || role === 'ADMIN'}}" class="control link note-remove"
+          data-id="{{item.id}}" catchtap="remove" disabled="{{saving}}">删除</button>
+      </view>
+      <view class="body">{{item.body}}</view>
+    </view>
+  </view>
+</view>
