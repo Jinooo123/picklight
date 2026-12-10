@@ -1,0 +1,41 @@
+# 本地 / 联调专用配置：内存库 + 自动建表 + 演示数据。
+#
+# 用法：mvn spring-boot:run -Dspring-boot.run.profiles=dev
+# 或 java -jar app.jar --spring.profiles.active=dev
+#
+# 不写进 application.yml，是为了不影响组里要用 MySQL 的 application-local.yml。
+server:
+  port: 8080
+
+spring:
+  datasource:
+    # MODE=MySQL 让 schema.sql 里的 AUTO_INCREMENT / DATETIME 等写法可直接用
+    url: jdbc:h2:mem:picklight;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ''
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+picklight:
+  jwt:
+    # 仅本地联调用；真实部署用环境变量 PICKLIGHT_JWT_SECRET 覆盖
+    secret: picklight-dev-secret-please-change
+    ttl-seconds: 43200
+  dev-data:
+    # 演示数据开关：false 时不灌 60+ 测试账号与动态
+    enabled: true
+
+logging:
+  level:
+    com.picklight: info

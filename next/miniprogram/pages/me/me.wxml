@@ -4,7 +4,7 @@
   <view wx:if="{{user}}">
     <view class="hero">
       <view class="card-title">{{user.nickname}}</view>
-      <view class="muted">{{user.username}} · {{total}} 个片刻</view>
+      <view class="muted">{{user.username}}<text wx:if="{{page}}"> · {{total}} 个片刻</text></view>
     </view>
     <view class="row">
       <button class="secondary" disabled="{{changingPassword}}" bindtap="toggle">账号与密码</button>
@@ -18,20 +18,27 @@
       <button bindtap="changePassword" loading="{{changingPassword}}"
         disabled="{{changingPassword || !oldPassword || !password}}">保存并重新登录</button>
     </view>
-    <view class="error" wx:if="{{error}}" bindtap="load">{{error}} · 点击重试</view>
-    <view class="card" wx:for="{{items}}" wx:key="id">
-      <view class="card-title">{{item.title}}</view>
-      <view class="body">{{item.body}}</view>
+    <view class="notice" wx:if="{{loading}}">正在加载我的回忆…</view>
+    <view class="error" wx:if="{{error}}" bindtap="retry">{{error}} · 点击重试</view>
+    <view class="card" wx:for="{{items}}" wx:key="id" bindtap="detail" data-id="{{item.id}}">
+      <view wx:if="{{item.sealed}}" class="sealed-card">
+        <view class="card-title">时光胶囊</view>
+        <view class="small">{{item.unlockLabel}} 开启</view>
+      </view>
+      <block wx:else>
+        <view class="card-title">{{item.title}}</view>
+        <view class="body">{{item.body}}</view>
+      </block>
       <view class="meta">
         <text>{{item.date}}</text>
         <text>{{item.status==='HIDDEN'?'已下架':'已发布'}}</text>
       </view>
       <view class="row">
-        <button wx:if="{{item.status==='PUBLISHED'}}" class="secondary" bindtap="edit" data-id="{{item.id}}">编辑</button>
-        <button class="danger" bindtap="remove" data-id="{{item.id}}">删除</button>
+        <button wx:if="{{!item.sealed && item.status==='PUBLISHED'}}" class="secondary" catchtap="edit" data-id="{{item.id}}">编辑</button>
+        <button class="danger" catchtap="remove" data-id="{{item.id}}">删除</button>
       </view>
     </view>
-    <view class="empty" wx:if="{{!items.length}}">还没有记录，今天就开始吧。</view>
+    <view class="empty" wx:if="{{page && !items.length && !loading && !error}}">还没有记录，今天就开始吧。</view>
   </view>
   <view wx:else class="empty">
     登录后，查看属于你的回忆。

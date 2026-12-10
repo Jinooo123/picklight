@@ -12,9 +12,11 @@ Page({
   data: {
     items: [],
     tags: [],
+    reserveTagRow: false,
     tagError: "",
     topicOptions: [ALL_TOPICS],
     featuredTopic: null,
+    memoryTopic: null,
     topicError: "",
     topicId: "",
     topicIndex: 0,
@@ -30,18 +32,29 @@ Page({
     page: 1,
     total: 0,
     loading: false,
+    feedUnverified: false,
     error: "",
   },
   onHide() {
     this.hidden = true;
+    this.tagVersion = (this.tagVersion || 0) + 1;
+    this.setData({
+      feedUnverified: !!this.data.items.length,
+      reserveTagRow: this.data.reserveTagRow || !!this.data.tags.length,
+      tags: [],
+    });
   },
   onShow() {
+    const returning = this.hidden;
     this.hidden = false;
     if (this.lastVisit?.inDetail) {
       this.lastVisit.inDetail = false;
       this.lastVisit.openingUntil = 0;
-      if (this.data.sortIndex) return this.refreshRankedFeed(this.lastVisit.scrollTop);
-      return this.checkReturnedPost(this.lastVisit.id);
+      return Promise.all([this.refreshRankedFeed(this.lastVisit.scrollTop), this.loadTags()]);
+    }
+    if (returning && this.data.items.length && !this.data.invalidDateRange) {
+      // 从其他标签页或后台回来，也刷新已读页，并纳入其间发布的新作品。
+      return Promise.all([this.refreshRankedFeed(this.scrollTop, this.data.page, null), this.loadTopics(), this.loadTags()]);
     }
     return this.load();
   },
@@ -98,10 +111,11 @@ Page({
     this.setData({ tagError: "" });
     try {
       const tags = await a.request("/tags");
-      if (this.tagVersion === version)
-        this.setData({ tags: markSelected(tags, this.data.selectedTags) });
+      if (this.tagVersion === version && !this.hidden)
+        this.setData({ tags: markSelected(tags, this.data.selectedTags), reserveTagRow: false });
     } catch (error) {
-      if (this.tagVersion === version) this.setData({ tagError: error.message });
+      if (this.tagVersion === version && !this.hidden)
+        this.setData({ tags: [], reserveTagRow: false, tagError: error.message });
     }
   },
   async loadTopics() {
@@ -112,7 +126,10 @@ Page({
       if (this.topicVersion !== version) return;
       const topicOptions = [ALL_TOPICS, ...topics];
       const topicIndex = topicOptions.findIndex(topic => topic.id === this.data.topicId);
-      this.setData({ topicOptions, featuredTopic: topics[0] || null, topicIndex: Math.max(0, topicIndex), topicError: "" });
+      this.setData({
+        topicOptions, featuredTopic: topics[0] || null,
+        topicIndex: Math.max(0, topicIndex), topicError: "",
+      });
       if (topicIndex < 0) return this.applyFilters({ topicId: "" });
     } catch (error) {
       if (this.topicVersion === version) this.setData({ topicError: error.message });
@@ -145,7 +162,7 @@ Page({
         items: [], total: 0, page: 1,
       });
       wx.stopPullDownRefresh();
-      return;
+      return this.loadTags();
     }
     // 只保留本次列表读取期间收到的卡片更新，下次刷新仍以服务端列表为准。
     const updates = new Map();
@@ -170,6 +187,7 @@ Page({
         items: previous.concat(incoming),
         total: b.total,
         page,
+        feedUnverified: !!this.hidden,
       });
     } catch (e) {
       if (requestId === this.requestId) {
@@ -194,21 +212,24 @@ Page({
   onFeedTouchMove() {
     this.touchVersion = (this.touchVersion || 0) + 1;
   },
-  async readRankedPages(lastPage, version) {
+  async readRankedPages(lastPage, version, snapshotMaxId) {
     let orderVersion;
     const items = [];
     for (let page = 1; page <= lastPage; page++) {
-      const result = await a.request(this.postsPath(page));
+      const result = await a.request(this.postsPath(page, snapshotMaxId));
       if (version !== this.requestId) return;
-      if (page === 1) orderVersion = result.orderVersion;
+      if (page === 1) {
+        orderVersion = result.orderVersion;
+        snapshotMaxId = result.snapshotMaxId;
+      }
       else if (orderVersion !== result.orderVersion) return;
       items.push(...result.items.map(a.post));
       if (page === lastPage || page * PAGE_SIZE >= result.total) {
-        return { orderVersion, items, total: result.total, page };
+        return { orderVersion, items, total: result.total, page, snapshotMaxId };
       }
     }
   },
-  async refreshRankedFeed(scrollTop = this.scrollTop, lastPage = this.data.page) {
+  async refreshRankedFeed(scrollTop = this.scrollTop, lastPage = this.data.page, snapshotMaxId = this.snapshotMaxId) {
     // 增删动态或评分、评论引起跨页移动时，原地替换已读范围，保留滚动位置。
     const version = ++this.requestId;
     const touchVersion = this.touchVersion;
@@ -219,11 +240,12 @@ Page({
     try {
       // 版本再次变化时丢弃临时结果，界面继续显示上一次完整的列表。
       for (let attempt = 0; attempt < 3; attempt++) {
-        const batch = await this.readRankedPages(lastPage, version);
+        const batch = await this.readRankedPages(lastPage, version, snapshotMaxId);
         if (version !== this.requestId) return;
         if (!batch) continue;
         this.orderVersion = batch.orderVersion;
-        this.setData({ items: batch.items, total: batch.total, page: batch.page }, () => {
+        this.snapshotMaxId = batch.snapshotMaxId;
+        this.setData({ items: batch.items, total: batch.total, page: batch.page, feedUnverified: !!this.hidden }, () => {
           if (!Number.isFinite(scrollTop)) return;
           wx.nextTick(() => {
             if (version === this.requestId && !this.hidden && this.touchVersion === touchVersion) {
@@ -237,6 +259,9 @@ Page({
     } catch (error) {
       if (version === this.requestId) {
         this.failedRankedPage = lastPage;
+        this.failedSnapshot = snapshotMaxId;
+        this.failedScrollTop = touchVersion === this.touchVersion ? scrollTop : this.scrollTop;
+        this.failedTouchVersion = this.touchVersion;
         this.setData({ error: error.message });
       }
     } finally {
@@ -244,7 +269,10 @@ Page({
     }
   },
   retry() {
-    if (this.failedRankedPage) return this.refreshRankedFeed(this.scrollTop, this.failedRankedPage);
+    if (this.failedRankedPage) {
+      const position = this.touchVersion === this.failedTouchVersion ? this.failedScrollTop : this.scrollTop;
+      return this.refreshRankedFeed(position, this.failedRankedPage, this.failedSnapshot);
+    }
     if (this.failedPage) return this.load(this.failedPage);
   },
   onReachBottom() {
@@ -262,7 +290,8 @@ Page({
   },
   async checkReturnedPost(id) {
     if (!this.data.items.some(item => item.id === id)) return;
-    if (this.data.sortIndex && !this.hidden) return this.refreshRankedFeed();
+    if (!this.hidden && (this.data.sortIndex || this.data.feedUnverified))
+      return this.refreshRankedFeed();
     if (!this.returnChecks) this.returnChecks = new Map();
     const check = { updates: null };
     this.returnChecks.set(id, check);
@@ -296,7 +325,7 @@ Page({
   },
   detail(e) {
     const now = Date.now();
-    if (this.hidden || now < (this.lastVisit?.openingUntil || 0)) return;
+    if (this.hidden || this.data.feedUnverified || now < (this.lastVisit?.openingUntil || 0)) return;
     const id = Number(e.currentTarget.dataset.id);
     // 转场中防连点。若系统忽略导航也未回调，首页仍能再次打开卡片。
     const visit = { id, inDetail: true, openingUntil: now + NAVIGATION_TIMEOUT_MS, scrollTop: this.scrollTop || 0 };

@@ -62,9 +62,9 @@ npm run build
 
 自动化队列测试使用可控的 `wx.uploadFile` 替身；服务端测试使用真实临时 HTTP 服务和 multipart 上传。相机权限、相册权限、后台切换、临时文件存活时间和不同手机的 MP4 解码兼容性仍需开发者工具及真机验收。
 
-## 与 PR #127 草稿功能对接
+## 本机草稿与上传队列
 
-不要在草稿模块内复制上传实现。编辑页提供以下稳定接口：
+PR #127 的账号隔离草稿箱已经与媒体队列整合。`drafts.js` 仍只负责本地记录的保存、读取和删除，上传状态机只存在于 `upload-queue.js`。编辑表单通过以下稳定接口衔接两者：
 
 ```js
 this.getMediaAttachments();
@@ -76,14 +76,17 @@ this.getMediaSnapshot();
 this.restoreMediaAttachments(attachments, { autoUpload: true });
 ```
 
-建议成员 1 按以下方式接入：
+当前接线规则：
 
-1. 保存草稿时调用 `getMediaAttachments()`，保持返回数组顺序，不要自行按 ID 排序。
-2. 页面恢复后调用 `restoreMediaAttachments(draft.media, { autoUpload: true })`。
+1. 保存草稿时调用 `getMediaAttachments()`，返回字段固定为 `{ id, type, url, localPath, status }`，保持数组顺序。
+2. 页面恢复时会验证本地临时文件是否仍可访问，再调用 `restoreMediaAttachments(draft.media, { autoUpload: true })`。
 3. `status: "uploaded"` 且带有效 `id` 的附件会直接恢复，绝不会再次上传。
-4. 没有后端 ID、但有 `localPath` 的本地附件会按状态恢复；上次处于 `uploading` 的项会转为 `failed` 并提示重新上传，因为不能保证小程序退出后的上传任务仍在运行。
-5. 如果只想恢复界面而暂不继续等待项，省略 `autoUpload`，之后由用户触发失败项重试。
-6. 草稿的公开兼容字段保持 `{ id, type, url, localPath, status }`；不要依赖队列内部 `clientId` 跨页面保持不变。
-7. 合并 `editor.js` 冲突时，保留成员 1 的草稿保存/恢复时机，把上述三个页面方法接入对应生命周期；不要改写 `upload-queue.js` 的状态机。
+4. 有效的待上传本地附件恢复后继续上传；上次上传失败或被取消的附件保持原状态，由用户选择重试或移除。
+5. 已失效的本地路径恢复为不可重试的失败项，明确提示移除后重新选择，不会伪装成上传成功。
+6. 移除、取消、重试、上传成功或失败都会同步更新当前草稿；上传进度只保留在页面快照中，不频繁写入草稿存储。
+7. 发布失败保留草稿、文字和成功附件；只有服务端确认发布成功后才删除当前草稿并清空队列。
+8. `clientId` 是单次页面实例内的控制标识，恢复草稿后会重新生成，草稿代码不得持久化或依赖它。
 
-页面 `onHide` 不会取消队列，页面实例仍存活时状态会保留。`onUnload` 会中止活动上传并隔离迟到回调；草稿代码如需在退出时保存，应先调用 `getMediaAttachments()`，再销毁页面。
+页面 `onHide` 会保存草稿但不主动取消队列，页面实例仍存活时状态会保留。`onUnload` 先保存草稿，再中止活动上传并隔离迟到回调；重新进入后，原 `uploading` 项会恢复为“上传已中断”的可重试失败项，不承诺微信后台或页面销毁后继续上传。
+
+完整真机演示步骤、录屏关键画面和结果记录模板见 [`../docs/member6-device-demo.md`](../docs/member6-device-demo.md)。

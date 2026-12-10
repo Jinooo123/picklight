@@ -9,10 +9,10 @@ import {
   nextTick,
 } from "vue";
 import { nextRatingSequence } from "./rating-sequence.js";
+import PhotoNotes from "./PhotoNotes.vue";
 import { readCommentWindow } from "../../miniprogram/comment-pages.js";
 import {
   Aperture,
-  Compass,
   BookOpen,
   Plus,
   Search,
@@ -24,14 +24,10 @@ import {
   ImagePlus,
   Film,
   LogOut,
-  LayoutDashboard,
-  Users,
   ShieldCheck,
   Trash2,
-  Eye,
   CalendarDays,
   Settings,
-  Menu,
   RefreshCw,
   Camera,
   ChevronDown,
@@ -48,11 +44,14 @@ import {
   Save,
   Play,
   UploadCloud,
-  Grip,
 } from "lucide-vue-next";
+function topicIdInUrl() {
+  return Number(/^#topic\/([1-9]\d*)$/.exec(location.hash)?.[1]) || null;
+}
+const topicPageId = ref(topicIdInUrl());
 const user = ref(null),
   token = ref(localStorage.getItem("moment-token") || ""),
-  view = ref(location.hash.startsWith("#admin") ? "admin" : "discover"),
+  view = ref(topicPageId.value ? "topic" : location.hash.startsWith("#admin") ? "admin" : "discover"),
   adminTab = ref("overview"),
   modal = ref(""),
   dialog = ref(""),
@@ -61,6 +60,8 @@ const user = ref(null),
   busy = ref(false),
   loading = ref(false),
   feedLoading = ref(true),
+  feedGrid = ref(null),
+  pendingFeedHeight = ref(0),
   error = ref(""),
   toast = ref(""),
   posts = ref([]),
@@ -73,6 +74,7 @@ const user = ref(null),
   criteria = ref(emptyCriteria()),
   feedError = ref(""),
   optionsError = ref(""),
+  adminLoadError = ref(""),
   filters = ref(false),
   selected = ref(null),
   comments = ref([]),
@@ -106,7 +108,13 @@ const mediaIndex = ref(0),
   fileInput = ref(null),
   sort = ref("latest");
 const pageSize = 10;
+const sharedTopic = computed(() => topics.value.find(topic => topic.title === "共同回忆" && topic.creator_id == null));
+const pageTopic = computed(() => topics.value.find(topic => topic.id === topicPageId.value));
 let feedRevision = 0;
+let editorOpenRevision = 0;
+let adminRevision = 0;
+let optionsRevision = 0;
+let topicIdAfterLogin = null;
 function emptyCriteria() {
   return { q: "", tags: [], topic: "", from: "", to: "" };
 }
@@ -128,11 +136,162 @@ const activeConditions = computed(() => {
 });
 let commentAttempt;
 let detailRevision = 0;
+let activeDetailRead;
 let commentsRevision = 0;
 let commentOrderVersion;
+let loadedCommentPage = 1;
 let feedPosition = 0;
 const categoryTags = computed(() => tags.value.map(t => t.name));
 const activeMedia = computed(() => selected.value?.media[mediaIndex.value]);
+const photoNumbers = computed(() => Object.fromEntries((selected.value?.media || []).map((m, i) => [m.id, i + 1])));
+const photoViewer = ref(null);
+const checkingCommentOrigin = shallowRef(null);
+const returnedCommentId = ref(null);
+const photoEntry = ref(null);
+const photoDraft = ref(null);
+const photoViewState = ref(null);
+const hasUnsavedPhotoNote = computed(() => Boolean(photoDraft.value?.unconfirmed || photoDraft.value?.body?.trim()));
+function warnOnPendingPhoto(event) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+watch(hasUnsavedPhotoNote, (unsaved, _, onCleanup) => {
+  if (!unsaved) return;
+  window.addEventListener("beforeunload", warnOnPendingPhoto);
+  onCleanup(() => window.removeEventListener("beforeunload", warnOnPendingPhoto));
+});
+watch([() => photoViewer.value?.mediaId, token, () => selected.value?.id], ([media, session, post], [previousMedia, previousSession, previousPost]) => {
+  const sameAlbum = media && previousMedia && session === previousSession && post === previousPost;
+  const markersVisible = Boolean(sameAlbum && photoViewState.value?.markersVisible);
+  photoDraft.value = null;
+  photoViewState.value = { query: "", mine: false, oldest: false, selectedId: null, markersVisible, handledFocus: null };
+}, { flush: "sync", immediate: true });
+const photoNotesVersion = ref(0);
+const workspaceCheck = shallowRef(null);
+watch([modal, editor], () => { workspaceCheck.value = null; }, { flush: "sync" });
+watch(modal, () => { photoViewer.value = null; returnedCommentId.value = null; });
+function canLeavePhoto() {
+  if (!hasUnsavedPhotoNote.value) return true;
+  return confirm(photoDraft.value.unconfirmed
+    ? "这条照片留言可能已经发送。离开后将无法在这里重新确认，仍要离开吗？"
+    : "这条照片留言还未保存，确定放弃并离开吗？");
+}
+function openPhotoNotes(mediaId, noteId = null) {
+  const index = selected.value.media.findIndex(m => m.type === "image" && m.id === mediaId);
+  if (index < 0 || !canLeavePhoto()) return;
+  // 从同一张照片的另一条评论进入时，草稿坐标也需要随这次导航清空。
+  photoDraft.value = null;
+  returnedCommentId.value = null;
+  mediaIndex.value = index;
+  photoViewer.value = { mediaId, noteId, originCommentId: noteId, originPage: noteId ? loadedCommentPage : 1 };
+}
+function chooseGalleryItem(index) {
+  if (index === mediaIndex.value || !canLeavePhoto()) return;
+  mediaIndex.value = index;
+  if (photoViewer.value) {
+    photoViewer.value = { ...photoViewer.value, mediaId: activeMedia.value.id, noteId: null, saved: false };
+  }
+}
+async function closePhotoNotes() {
+  const viewer = photoViewer.value;
+  if (!viewer || checkingCommentOrigin.value === viewer || !canLeavePhoto()) return;
+  const origin = viewer.originCommentId;
+  if (origin) {
+    checkingCommentOrigin.value = viewer;
+    const result = await readComments();
+    if (checkingCommentOrigin.value === viewer) checkingCommentOrigin.value = null;
+    if (photoViewer.value !== viewer) return;
+    if (!result || (result.sourceSearchIncomplete && !result.items.some(item => item.id === origin))) {
+      notice(commentsError.value || "评论列表正在更新，请再试一次");
+      return;
+    }
+  }
+  photoViewer.value = null;
+  await nextTick();
+  if (modal.value !== "detail" || photoViewer.value) return;
+  const commentLink = origin && document.getElementById("locate-photo-comment-" + origin);
+  returnedCommentId.value = commentLink ? origin : null;
+  (commentLink || photoEntry.value)?.focus();
+  if (origin && !commentLink) notice("来源留言已移除");
+  if (!document.hidden && !workspaceCheck.value && activeDetailRead !== detailRevision)
+    void refreshDetail(selected.value.id, false, true);
+}
+function concealDetail() {
+  workspaceCheck.value = { error: "" };
+  ++detailRevision;
+  ++commentsRevision;
+  comments.value = [];
+  nextCommentsPage.value = null;
+  if (dialog.value === "rating") closeDialog();
+}
+async function resumePage() {
+  const detailId = modal.value === "detail" && selected.value?.id;
+  const form = modal.value === "editor" && editor.value.id && editor.value;
+  if (detailId) concealDetail();
+  else workspaceCheck.value = form ? { error: "" } : null;
+  const check = workspaceCheck.value;
+  // 详情和编辑页下方的列表也可能包含刚刚被封存的作品。
+  if (view.value === "admin") {
+    if (user.value?.role === "ADMIN" && ["overview", "posts"].includes(adminTab.value)) {
+      ++adminRevision;
+      stats.value = null;
+      adminRows.value = [];
+      total.value = 0;
+      loading.value = true;
+      if (!document.hidden) void loadAdmin();
+    }
+  } else if (view.value !== "mine" || user.value) {
+    ++feedRevision;
+    ++optionsRevision;
+    if (feedGrid.value) pendingFeedHeight.value = feedGrid.value.offsetHeight;
+    feedLoading.value = true;
+    tags.value = [];
+    if (!document.hidden) {
+      void load(false);
+      void loadFilterOptions();
+    }
+  }
+  if (document.hidden || !check) return;
+  if (detailId) return refreshDetail(detailId, true);
+  try {
+    const latest = await api("/posts/" + form.id);
+    if (workspaceCheck.value !== check) return;
+    if (!latest.sealed && latest.user_id === user.value?.id) {
+      workspaceCheck.value = null;
+      return;
+    }
+  } catch (e) {
+    if (workspaceCheck.value !== check) return;
+    if (e.status !== 404) {
+      workspaceCheck.value = { error: e.message };
+      return;
+    }
+  }
+  closePage();
+  notice("这条片刻当前无法编辑");
+}
+async function photoNoteChanged({ postId, mediaId, session, draft, noteId }) {
+  if (token.value !== session) return;
+  if (modal.value === "detail" && selected.value?.id === postId) {
+    if (photoViewer.value?.mediaId === mediaId) {
+      if (draft && photoDraft.value === draft) {
+        photoDraft.value = null;
+        photoViewer.value = { ...photoViewer.value, noteId, saved: true };
+      } else {
+        photoNotesVersion.value++;
+      }
+    }
+    if (!document.hidden) await refreshDetail(postId, true);
+  }
+  if (view.value !== "admin") await load(false, { background: true });
+}
+async function photoUnavailable(id) {
+  if (modal.value !== "detail" || selected.value?.id !== id) return;
+  concealDetail();
+  photoViewer.value = null;
+  notice("照片已移除或作品不可见");
+  await refreshDetail(id, true);
+}
 const isWorkspace = computed(
   () => view.value === "admin" || ["editor", "detail"].includes(modal.value),
 );
@@ -170,22 +329,28 @@ function removeCondition({ field, value }) {
 }
 function submitSearch(discover = false) {
   if (discover) {
+    if (!canLeavePhoto()) return;
     view.value = "discover";
+    topicPageId.value = null;
     modal.value = "";
-    if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+    if (location.hash) history.replaceState(history.state, "", location.pathname + location.search);
     feedScroll();
   }
   criteria.value.q = searchInput.value.trim();
   return load();
 }
 function discoverTag(value) {
+  if (!canLeavePhoto()) return;
   modal.value = "";
   view.value = "discover";
+  if (topicPageId.value) history.replaceState(history.state, "", location.pathname + location.search);
+  topicPageId.value = null;
   if (!criteria.value.tags.includes(value)) criteria.value.tags.push(value);
   load();
   feedScroll();
 }
 function chooseTopic(t) {
+  if (t.id === sharedTopic.value?.id) return navigate("topic", t.id);
   criteria.value.topic = String(t.id);
   load();
   feedScroll();
@@ -207,11 +372,19 @@ function closeUnavailableDetail(id) {
   if (modal.value === "detail") return closePage();
   return load(false, { background: true });
 }
+function draftKey() {
+  const suffix = view.value === "topic" ? "-topic-" + topicPageId.value : "";
+  return "moment-web-draft-" + user.value.id + suffix;
+}
+let sharedDraftSource = null;
 function saveDraft() {
-  localStorage.setItem(
-    "moment-web-draft-" + user.value.id,
-    JSON.stringify(editor.value),
-  );
+  const key = draftKey();
+  // 各标签页独立保存，即使正文相同，也只清理本次发布所使用的版本。
+  const draftVersion = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const snapshot = JSON.stringify({ ...editor.value, draftVersion });
+  localStorage.setItem(key, snapshot);
+  sharedDraftSource = snapshot;
+  sessionStorage.removeItem(key);
   draftSaved.value = new Date().toLocaleTimeString("zh-CN", {
     hour: "2-digit",
     minute: "2-digit",
@@ -219,14 +392,45 @@ function saveDraft() {
   notice("草稿已保存到本机");
 }
 function restoreDraft() {
+  sharedDraftSource = null;
   try {
-    const draft = JSON.parse(
-      localStorage.getItem("moment-web-draft-" + user.value.id) || "null",
-    );
+    const key = draftKey();
+    const pending = JSON.parse(sessionStorage.getItem(key) || "null");
+    let draft;
+    if (pending) {
+      // 旧版本按标签页暂存的是表单本身，没有记录它来自哪版共享草稿。
+      draft = pending.form || pending;
+      sharedDraftSource = pending.savedDraft ?? null;
+    } else {
+      sharedDraftSource = localStorage.getItem(key);
+      draft = JSON.parse(sharedDraftSource);
+    }
     if (draft && !draft.id) editor.value = draft;
   } catch {
     /* 旧草稿无效时使用空表单 */
   }
+}
+function newPostForm() {
+  return {
+    id: null,
+    title: "",
+    body: "",
+    tags: "",
+    topicId: view.value === "topic" ? topicPageId.value : criteria.value.topic || "",
+    media: [],
+    capsule: false,
+    unlockLocal: "",
+  };
+}
+function discardSubmission() {
+  if (!confirm("放弃当前表单里的文字和附件，另写一条？如果上次投稿已发布，原作品会保留。")) return;
+  const key = draftKey();
+  sessionStorage.removeItem(key);
+  if (sharedDraftSource && localStorage.getItem(key) === sharedDraftSource) localStorage.removeItem(key);
+  sharedDraftSource = null;
+  editor.value = newPostForm();
+  draftSaved.value = "";
+  error.value = "";
 }
 function trapFocus(e) {
   const items = [
@@ -243,22 +447,27 @@ function trapFocus(e) {
   }
 }
 function escapeKey(e) {
-  if (e.key === "Escape") {
+  if (e.key === "Escape" && !e.isComposing) {
     if (dialog.value) dismissDialog();
     accountMenu.value = false;
     ownerMenu.value = false;
   }
 }
-watch(
-  dialog,
-  async (value) => {
-    document.body.style.overflow = value ? "hidden" : "";
-    if (value) {
-      await nextTick();
-      document.querySelector(value === "rating" ? ".rating-cancel" : ".dialog input")?.focus();
-    }
-  },
-);
+let dialogOpener = null;
+watch(dialog, (value) => {
+  document.body.style.overflow = value ? "hidden" : "";
+  if (value) {
+    const selector = value === "rating" ? ".rating-cancel" : ".dialog input";
+    (document.querySelector(selector) || document.querySelector(".dialog .close"))?.focus();
+  } else {
+    // 登录成功后，用户菜单会替换原来的登录按钮。
+    const accountButton = ".header-login, .account-trigger";
+    const target = !dialogOpener?.isConnected && dialogOpener?.matches(accountButton)
+      ? document.querySelector(accountButton) : dialogOpener;
+    if (target?.isConnected) target.focus({ preventScroll: true });
+    dialogOpener = null;
+  }
+}, { flush: "post" });
 function cancelUpload() {
   uploadRequest.value?.abort();
   uploadRequest.value = null;
@@ -267,18 +476,19 @@ function cancelUpload() {
 watch([modal, editor, token], cancelUpload, { flush: "sync" });
 onMounted(() => window.addEventListener("keydown", escapeKey));
 onBeforeUnmount(() => {
+  clearTimeout(toastTimer);
   cancelUpload();
   authRequest.value?.abort();
   window.removeEventListener("online", retrySession);
+  window.removeEventListener("popstate", followHistory);
+  document.removeEventListener("visibilitychange", resumePage);
   window.removeEventListener("keydown", escapeKey);
   document.body.style.overflow = "";
 });
-const title = computed(
-  () =>
-    ({ discover: "发现片刻", mine: "我的回忆", admin: "管理工作台" })[
-      view.value
-    ],
-);
+const activeNav = computed(() => {
+  if (modal.value === "editor") return "editor";
+  return view.value === "topic" ? "discover" : view.value;
+});
 const chartMax = computed(() =>
   Math.max(
     1,
@@ -328,6 +538,7 @@ async function api(url, options = {}) {
 }
 function forgetSession(previousToken) {
   if (previousToken !== token.value) return;
+  topicIdAfterLogin = null;
   token.value = "";
   user.value = null;
   clearCredentialForms();
@@ -347,9 +558,11 @@ function forgetSession(previousToken) {
   adminRows.value = [];
   audit.value = [];
 }
-function notice(t) {
-  toast.value = t;
-  setTimeout(() => (toast.value = ""), 3500);
+let toastTimer;
+function notice(message) {
+  clearTimeout(toastTimer);
+  toast.value = message;
+  toastTimer = setTimeout(() => { toast.value = ""; }, 3500);
 }
 async function action(fn) {
   if (busy.value) return;
@@ -366,10 +579,17 @@ async function action(fn) {
 }
 function open(name) {
   error.value = "";
-  if (["auth", "password", "about", "rating"].includes(name)) dialog.value = name;
-  else modal.value = name;
+  if (["auth", "password", "about", "rating"].includes(name)) {
+    const active = document.activeElement;
+    if (!dialog.value && active?.closest(".moment-app")) {
+      // 账号菜单打开弹窗后会收起，焦点应返回仍在页面上的菜单按钮。
+      dialogOpener = active.closest(".account-dropdown") ? document.querySelector(".account-trigger") : active;
+    }
+    dialog.value = name;
+  } else modal.value = name;
 }
 function closeDialog() {
+  topicIdAfterLogin = null;
   if (dialog.value === "auth" || dialog.value === "password") clearCredentialForms();
   pendingScore.value = 0;
   authRequest.value?.abort();
@@ -438,7 +658,7 @@ async function load(reset = true, { background = false } = {}) {
       page: String(page.value),
       pageSize: String(pageSize),
       sort: sort.value,
-      q, topic, from, to,
+      q, topic: view.value === "topic" ? String(topicPageId.value) : topic, from, to,
     });
     for (const tag of tags) params.append("tag", tag);
     const b = await api(
@@ -455,17 +675,46 @@ async function load(reset = true, { background = false } = {}) {
   } catch (e) {
     if (revision === feedRevision && !silent) feedError.value = e.message;
   } finally {
-    if (revision === feedRevision) feedLoading.value = false;
+    if (revision === feedRevision) {
+      feedLoading.value = false;
+      pendingFeedHeight.value = 0;
+    }
   }
 }
-async function navigate(v) {
+function viewHash(v, topicId) {
+  return v === "topic" ? "#topic/" + topicId : v === "admin" ? "#admin" : "";
+}
+let historyPosition = window.navigation?.currentEntry?.index ?? history.state?.momentPosition ?? 0;
+history.replaceState({ ...history.state, momentPosition: historyPosition }, "");
+async function followHistory(event) {
+  const next = window.navigation?.currentEntry?.index ?? event.state?.momentPosition ?? historyPosition + 1;
+  // 取消导航后回到原记录的 popstate 不应关闭详情或再次询问。
+  if (next === historyPosition) return;
+  if (!canLeavePhoto()) {
+    history.go(historyPosition - next);
+    return;
+  }
+  historyPosition = next;
+  if (history.state?.momentPosition !== next)
+    history.replaceState({ ...history.state, momentPosition: next }, "");
+  const id = topicIdInUrl();
+  await navigate(id ? "topic" : location.hash === "#admin" ? "admin" : "discover", id, false);
+}
+async function navigate(v, topicId = null, updateUrl = true) {
+  if (updateUrl && !canLeavePhoto()) return;
   if (v === "mine" && !(await needLogin())) return;
+  if (dialog.value) closeDialog();
   modal.value = "";
   accountMenu.value = false;
   ownerMenu.value = false;
   window.scrollTo({ top: 0, behavior: "instant" });
   view.value = v;
-  location.hash = v === "admin" ? "admin" : "";
+  topicPageId.value = v === "topic" ? topicId : null;
+  const hash = viewHash(v, topicId);
+  if (updateUrl && hash !== location.hash) {
+    history.pushState({ momentPosition: ++historyPosition }, "", location.pathname + location.search + hash);
+  }
+  if (v === "topic") sort.value = "latest";
   page.value = 1;
   clearCriteria();
   if (v === "admin") {
@@ -496,9 +745,12 @@ async function login() {
   token.value = session.token;
   user.value = session.user;
   localStorage.setItem("moment-token", session.token);
+  const returnTopic = topicIdAfterLogin;
   closeDialog();
   notice("欢迎来到片刻");
-  if (modal.value === "detail") {
+  if (returnTopic && view.value === "topic" && topicPageId.value === returnTopic && !modal.value) {
+    await publish();
+  } else if (modal.value === "detail") {
     const detailReady = refreshDetail(selected.value.id, true);
     if (view.value === "mine") await load(false);
     await detailReady;
@@ -509,6 +761,7 @@ async function login() {
 }
 async function logout() {
   await action(async () => {
+    if (!canLeavePhoto()) return;
     const previousToken = token.value;
     try {
       await api("/auth/logout", { method: "POST" });
@@ -521,23 +774,50 @@ async function logout() {
   });
 }
 async function publish(p) {
-  if (!(await needLogin())) return;
+  if (!canLeavePhoto()) return;
+  const opening = ++editorOpenRevision;
+  const fromTopic = !p && view.value === "topic" ? topicPageId.value : null;
+  if (!(await needLogin())) {
+    if (fromTopic && topicPageId.value === fromTopic && dialog.value === "auth") {
+      topicIdAfterLogin = fromTopic;
+    }
+    return;
+  }
+  if (p) {
+    const item = p;
+    const source = modal.value;
+    const sourceView = view.value;
+    const session = token.value;
+    const sourceRevision = () => source === "detail" ? detailRevision : feedRevision;
+    const revision = sourceRevision();
+    const current = () => opening === editorOpenRevision && revision === sourceRevision() &&
+      modal.value === source && view.value === sourceView && token.value === session &&
+      (source === "detail" ? selected.value === item : posts.value.includes(item));
+    try {
+      p = await api("/posts/" + p.id);
+    } catch (e) {
+      if (current()) notice(e.message);
+      return;
+    }
+    if (!current()) return;
+    if (p.sealed) {
+      if (source === "detail") { concealDetail(); await refreshDetail(p.id, true); }
+      else await load(false);
+      return notice("胶囊开启后可编辑");
+    }
+  }
   editor.value = p
     ? {
         ...p,
         tags: p.tags.join("，"),
         topicId: p.topic_id || "",
         media: [...p.media],
+        capsule: false,
+        unlockLocal: "",
       }
-    : {
-        title: "",
-        body: "",
-        tags: "",
-        topicId: criteria.value.topic || "",
-        media: [],
-        id: null,
-      };
+    : newPostForm();
   if (!p) restoreDraft();
+  if (!p && view.value === "topic") editor.value.topicId = topicPageId.value;
   draftSaved.value = "";
   open("editor");
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -570,21 +850,48 @@ async function upload(e) {
 async function save() {
   await action(async () => {
     const f = editor.value;
-    await api("/posts" + (f.id ? "/" + f.id : ""), {
-      method: f.id ? "PUT" : "POST",
-      body: {
-        title: f.title,
-        body: f.body,
-        tags: f.tags.split(/[,，\s]+/).filter(Boolean),
-        topicId: f.topicId || null,
-        mediaIds: f.media.map((m) => m.id),
-      },
-    });
+    const key = draftKey();
+    const unlock = f.capsule ? new Date(f.unlockLocal) : null;
+    if (unlock && !Number.isFinite(unlock.getTime())) throw Error("请选择胶囊开启时间");
+    const body = {
+      title: f.title,
+      body: f.body,
+      tags: f.tags.split(/[,，\s]+/).filter(Boolean),
+      topicId: f.topicId || null,
+      mediaIds: f.media.map((m) => m.id),
+      ...(unlock && { unlockAt: unlock.toISOString() }),
+    };
+    if (f.id) {
+      await api("/posts/" + f.id, { method: "PUT", body });
+    } else {
+      const signature = JSON.stringify(body);
+      if (!f.createAttempt) {
+        f.createAttempt = { id: crypto.getRandomValues(new Uint32Array(4)).join("-"), signature, revision: 1 };
+      } else if (f.createAttempt.signature !== signature) {
+        f.createAttempt.signature = signature;
+        f.createAttempt.revision = (f.createAttempt.revision ?? 1) + 1;
+      }
+      // 保留本标签页尚未确认的投稿；刷新后仍可用同一个标识重试。
+      const savedDraft = sharedDraftSource;
+      const submitted = JSON.stringify({ form: f, savedDraft });
+      try {
+        sessionStorage.setItem(key, submitted);
+      } catch {
+        // 存储空间已满时，当前表单仍可使用同一个标识重试。
+      }
+      await api("/posts", {
+        method: "POST",
+        body: { ...body, requestId: f.createAttempt.id, requestRevision: f.createAttempt.revision ?? 1 },
+      });
+      if (sessionStorage.getItem(key) === submitted) sessionStorage.removeItem(key);
+      if (savedDraft && localStorage.getItem(key) === savedDraft) localStorage.removeItem(key);
+    }
+    if (editor.value !== f || modal.value !== "editor") return;
     modal.value = "";
-    if (!f.id) localStorage.removeItem("moment-web-draft-" + user.value.id);
+    if (!f.id && view.value === "topic") sort.value = "latest";
     await load();
     notice(f.id ? "片刻已更新" : "你的片刻已发布");
-    tags.value = await api("/tags");
+    await loadFilterOptions();
   });
 }
 async function detail(p) {
@@ -608,6 +915,7 @@ async function detail(p) {
     hoverScore.value = 0;
     comments.value = [];
     nextCommentsPage.value = null;
+    loadedCommentPage = 1;
     mediaIndex.value = 0;
     ownerMenu.value = false;
     commentAttempt = null;
@@ -618,7 +926,8 @@ async function detail(p) {
     await readComments();
   });
 }
-async function readComments(pageNumber = 1) {
+async function readComments(pageNumber) {
+  if (selected.value?.sealed) return;
   const id = selected.value.id;
   const revision = ++commentsRevision;
   const session = token.value;
@@ -626,28 +935,33 @@ async function readComments(pageNumber = 1) {
     modal.value === "detail" && selected.value?.id === id;
   commentsError.value = "";
   readingComments.value = true;
+  const origin = !pageNumber && photoViewer.value?.originCommentId;
+  const targetPage = pageNumber || (origin ? photoViewer.value.originPage : 1);
   try {
-    const result = await readCommentWindow(api, id, pageNumber, comments.value, commentOrderVersion, current);
+    const result = await readCommentWindow(api, id, targetPage, comments.value, commentOrderVersion, current, origin);
     if (!result || !current()) return;
     commentOrderVersion = result.orderVersion;
     comments.value = result.items;
+    loadedCommentPage = result.page;
     selected.value.commentCount = result.total;
     nextCommentsPage.value = result.hasMore ? result.page + 1 : null;
+    return result;
   } catch (e) {
     if (!current()) return;
     if (e.status === 404) {
-      await closeUnavailableDetail(id);
-      notice(e.message);
+      concealDetail();
+      await refreshDetail(id);
     } else {
       commentsError.value = e.message;
-      nextCommentsPage.value = pageNumber;
+      nextCommentsPage.value = pageNumber || 1;
     }
   } finally {
     if (revision === commentsRevision) readingComments.value = false;
   }
 }
-async function refreshDetail(id, reloadComments = false) {
+async function refreshDetail(id, reloadComments = false, background = false) {
   const revision = ++detailRevision;
+  activeDetailRead = revision;
   const initialCommentsRevision = commentsRevision;
   const session = token.value;
   const isCurrent = () => revision === detailRevision && session === token.value &&
@@ -655,17 +969,35 @@ async function refreshDetail(id, reloadComments = false) {
   try {
     const post = await api("/posts/" + id);
     if (isCurrent()) {
-      if (initialCommentsRevision !== commentsRevision) post.commentCount = selected.value.commentCount;
+      if (post.sealed) {
+        ++commentsRevision;
+        comments.value = [];
+        comment.value = "";
+        commentAttempt = null;
+        readingComments.value = false;
+        nextCommentsPage.value = null;
+        commentsError.value = "";
+        if (dialog.value === "rating") closeDialog();
+      } else if (initialCommentsRevision !== commentsRevision) post.commentCount = selected.value.commentCount;
+      const previousMedia = activeMedia.value?.id;
+      const currentIndex = post.media.findIndex(item => item.id === previousMedia);
+      if (currentIndex < 0) photoViewer.value = null;
+      mediaIndex.value = Math.max(0, currentIndex);
       selected.value = post;
       score.value = post.myScore || 0;
+      workspaceCheck.value = null;
       if (reloadComments && initialCommentsRevision === commentsRevision) await readComments();
     }
   } catch (e) {
     if (!isCurrent()) return;
     if (e.status === 404) {
       await closeUnavailableDetail(id);
+    } else if (workspaceCheck.value) {
+      workspaceCheck.value = { error: e.message };
     }
-    notice(e.message);
+    if (!background || e.status === 404) notice(e.message);
+  } finally {
+    if (activeDetailRead === revision) activeDetailRead = undefined;
   }
 }
 async function chooseRating(n) {
@@ -682,6 +1014,7 @@ async function writeInteraction(id, path, options) {
   } catch (error) {
     if (error.status === 404 && session === token.value &&
         modal.value === "detail" && selected.value?.id === id) {
+      concealDetail();
       await refreshDetail(id, true);
     }
     throw error;
@@ -761,8 +1094,10 @@ async function removeComment(c) {
     const session = token.value;
     await writeInteraction(id, "/comments/" + c.id, { method: "DELETE" });
     if (modal.value === "detail" && selected.value?.id === id && token.value === session) {
+      if (c.mediaId) photoNotesVersion.value++;
       comments.value = comments.value.filter(item => item.id !== c.id);
-      await readComments();
+      if (c.mediaId) await refreshDetail(id, true);
+      else await readComments();
     }
     if (view.value !== "admin") await load(false, { background: true });
   });
@@ -778,6 +1113,7 @@ async function removePost(p) {
 }
 async function changePassword() {
   await action(async () => {
+    if (!canLeavePhoto()) return;
     const previousToken = token.value;
     await api("/me/password", { method: "PUT", body: password.value });
     if (token.value !== previousToken) return;
@@ -787,25 +1123,27 @@ async function changePassword() {
   });
 }
 async function loadAdmin() {
+  const revision = ++adminRevision;
+  const session = token.value;
+  const tab = adminTab.value;
+  const current = () => revision === adminRevision && session === token.value && tab === adminTab.value && view.value === "admin";
   loading.value = true;
+  adminLoadError.value = "";
   try {
-    if (adminTab.value === "overview") stats.value = await api("/admin/stats");
-    else if (adminTab.value === "audit")
-      audit.value = await api("/admin/audit");
-    else {
-      const b = await api(
-        "/admin/" +
-          (adminTab.value === "users" ? "users" : "posts") +
-          "?pageSize=50&q=" +
-          encodeURIComponent(searchAdmin.value),
-      );
-      adminRows.value = b.items;
-      total.value = b.total;
+    if (tab === "overview" || tab === "audit") {
+      const result = await api(tab === "overview" ? "/admin/stats" : "/admin/audit");
+      if (current()) (tab === "overview" ? stats : audit).value = result;
+    } else {
+      const result = await api("/admin/" + tab + "?pageSize=50&q=" + encodeURIComponent(searchAdmin.value));
+      if (current()) {
+        adminRows.value = result.items;
+        total.value = result.total;
+      }
     }
   } catch (e) {
-    error.value = e.message;
+    if (current()) adminLoadError.value = e.message;
   } finally {
-    loading.value = false;
+    if (revision === adminRevision) loading.value = false;
   }
 }
 async function moderate(row, status) {
@@ -827,6 +1165,13 @@ async function moderate(row, status) {
     notice("操作已记录");
   });
 }
+const nicknameSegments = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter("zh-CN", { granularity: "grapheme" })
+  : null;
+function avatarInitial(nickname) {
+  if (nicknameSegments) return nicknameSegments.segment(nickname).containing(0)?.segment || "";
+  return Array.from(nickname)[0] || "";
+}
 function date(s) {
   return new Date(s).toLocaleDateString("zh-CN", {
     timeZone: "Asia/Shanghai",
@@ -834,21 +1179,28 @@ function date(s) {
     day: "numeric",
   });
 }
+function openingTime(s) {
+  return new Date(s).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+}
 function mediaUrl(m) {
   return m.url + (m.url.startsWith("/uploads/") ? "?token=" + token.value : "");
 }
 async function loadFilterOptions() {
+  const revision = ++optionsRevision;
   optionsError.value = "";
   try {
     const [feedTopics, feedTags] = await Promise.all([api("/topics"), api("/tags")]);
+    if (revision !== optionsRevision) return;
     topics.value = feedTopics;
     tags.value = feedTags;
   } catch (e) {
-    optionsError.value = e.message;
+    if (revision === optionsRevision) optionsError.value = e.message;
   }
 }
 onMounted(async () => {
+  window.addEventListener("popstate", followHistory);
   window.addEventListener("online", retrySession);
+  document.addEventListener("visibilitychange", resumePage);
   await verifySession({ quiet: true });
   await Promise.all([
     loadFilterOptions(),
@@ -865,6 +1217,7 @@ onMounted(async () => {
       workspace: isWorkspace,
       reading: modal === 'detail',
       creating: modal === 'editor',
+      discovering: view === 'discover' && !isWorkspace,
     }"
   >
     <header class="site-header">
@@ -876,23 +1229,26 @@ onMounted(async () => {
         >
         <nav aria-label="主导航" class="main-nav">
           <button
-            :class="{ active: view === 'discover' && !modal }"
+            :class="{ active: activeNav === 'discover' }"
+            :aria-current="activeNav === 'discover' ? 'true' : undefined"
             @click="navigate('discover')"
           >
             发现
           </button>
-          <button :class="{ active: modal === 'editor' }" @click="publish()">
+          <button :class="{ active: activeNav === 'editor' }" :aria-current="activeNav === 'editor' ? 'true' : undefined" @click="publish()">
             <PencilLine :size="17" />发布
           </button>
           <button
-            :class="{ active: view === 'mine' && !modal }"
+            :class="{ active: activeNav === 'mine' }"
+            :aria-current="activeNav === 'mine' ? 'true' : undefined"
             @click="navigate('mine')"
           >
             我的回忆
           </button>
           <button
             v-if="user?.role === 'ADMIN'"
-            :class="{ active: view === 'admin' && !modal }"
+            :class="{ active: activeNav === 'admin' }"
+            :aria-current="activeNav === 'admin' ? 'true' : undefined"
             @click="navigate('admin')"
           >
             管理工作台
@@ -912,7 +1268,7 @@ onMounted(async () => {
             aria-label="用户菜单"
             :aria-expanded="accountMenu"
           >
-            <span class="avatar">{{ user.nickname.slice(0, 1) }}</span
+            <span class="avatar">{{ avatarInitial(user.nickname) }}</span
             ><ChevronDown :size="14" />
           </button>
           <div class="account-dropdown" v-if="accountMenu">
@@ -950,25 +1306,27 @@ onMounted(async () => {
         <section v-if="view === 'discover'" class="campus-hero">
           <img
             class="hero-photo"
-            src="/images/campus-sunset.png"
+            src="/images/campus-cover.webp"
             alt="晚霞下的校园钟塔与教学楼"
             fetchpriority="high"
           />
           <div class="hero-shade"></div>
           <div class="hero-inner">
-            <span class="hero-kicker">MOMENT / CAMPUS JOURNAL</span>
-            <h1>记录大学的每一个片刻</h1>
+            <h1><span>记录大学的</span><span>每一个片刻</span></h1>
             <p>用影像与文字，留住属于我们的青春日常</p>
-            <button class="hero-cta" @click="publish()">
-              <Camera :size="21" />发布片刻
-            </button>
-            <div class="hero-note">
-              <span>平凡的日子，也值得被认真收藏。</span
-              ><button @click="open('about')">
-                关于片刻 <ArrowUpRight :size="15" />
-              </button>
+            <div class="hero-actions">
+              <button class="hero-cta" @click="publish()"><Camera :size="18" />发布片刻</button>
+              <button class="hero-about" @click="open('about')">关于片刻 <ArrowUpRight :size="15" /></button>
             </div>
           </div>
+        </section>
+        <section v-else-if="view === 'topic'" class="personal-banner topic-banner">
+          <div>
+            <button class="subtle" @click="navigate('discover')"><ArrowLeft :size="16" /> 返回发现</button>
+            <h1>{{ pageTopic?.title || (optionsError ? "话题加载失败" : feedLoading ? "正在加载话题…" : "话题作品") }}</h1>
+            <p v-if="pageTopic">{{ pageTopic.description }}</p>
+          </div>
+          <button v-if="pageTopic" class="outline-light" @click="publish()"><Plus :size="19" />添加回忆</button>
         </section>
         <section v-else class="personal-banner">
           <div>
@@ -980,15 +1338,19 @@ onMounted(async () => {
             <Plus :size="19" />记录新的片刻
           </button>
         </section>
-        <div class="community-layout" id="moments-feed">
+        <div class="community-layout" :class="{ 'topic-feed': view === 'topic' }" id="moments-feed">
           <section class="feed-column">
             <div class="feed-toolbar">
               <div class="feed-title">
-                <h2>{{ view === "mine" ? "我的回忆" : "片刻广场" }}</h2>
-                <span>{{ feedTotal }} 个片刻</span>
+                <h2>{{ view === "topic" ? "话题作品" : view === "mine" ? "我的回忆" : "片刻广场" }}</h2>
+                <span :aria-hidden="feedLoading || !!feedError || invalidDateRange">{{ feedTotal }} 个片刻</span>
               </div>
               <div class="feed-actions">
+                <button v-if="view === 'discover' && sharedTopic" @click="navigate('topic', sharedTopic.id)">
+                  {{ sharedTopic.title }} <ArrowUpRight :size="15" />
+                </button>
                 <button
+                  v-if="view !== 'topic'"
                   :class="{ selected: filters }"
                   :aria-expanded="filters"
                   @click="filters = !filters"
@@ -1010,7 +1372,7 @@ onMounted(async () => {
             <p v-if="optionsError" role="alert">
               标签和主题加载失败 <button class="subtle" @click="loadFilterOptions()">重新加载</button>
             </p>
-            <div class="category-tabs" role="group" aria-label="标签筛选，可多选">
+            <div v-if="view !== 'topic'" class="category-tabs" role="group" aria-label="标签筛选，可多选">
               <button :class="{ active: !criteria.tags.length }" :aria-pressed="!criteria.tags.length" @click="chooseTag('')">
                 全部</button
               ><button
@@ -1023,7 +1385,7 @@ onMounted(async () => {
                 {{ t }}
               </button>
             </div>
-            <form v-if="filters" class="filter-panel" @submit.prevent="submitSearch()">
+            <form v-if="filters && view !== 'topic'" class="filter-panel" @submit.prevent="submitSearch()">
               <label
                 >关键词<input
                   v-model="searchInput"
@@ -1045,18 +1407,21 @@ onMounted(async () => {
                 v-for="condition in activeConditions"
                 :key="condition.field + ':' + (condition.value || '')"
                 :aria-label="'移除' + condition.label"
+                :title="condition.label"
                 @click="removeCondition(condition)"
               >
-                {{ condition.label }} <X :size="14" />
+                <span>{{ condition.label }}</span><X :size="14" />
               </button>
               <button class="clear-query" @click="resetFilters()">清空条件</button>
             </div>
             <div class="state" v-if="invalidDateRange" role="alert">
               <p class="error">开始日期不能晚于结束日期，请调整日期或重置筛选。</p>
             </div>
-            <div class="state" v-else-if="feedLoading">
-              <RefreshCw class="spin" :size="22" />
-              <p>正在寻找那些值得记住的片刻…</p>
+            <div class="state" v-else-if="feedLoading" :style="pendingFeedHeight ? { minHeight: pendingFeedHeight + 'px' } : null">
+              <div class="feed-progress" role="status">
+                <RefreshCw class="spin" :size="22" />
+                <p>正在寻找那些值得记住的片刻…</p>
+              </div>
             </div>
             <div class="state" v-else-if="feedError">
               <p class="error">{{ feedError }}</p>
@@ -1068,21 +1433,29 @@ onMounted(async () => {
                 <h3>没有符合条件的片刻</h3>
                 <button class="primary" @click="resetFilters()">清空条件，查看全部</button>
               </template>
+              <template v-else-if="view === 'topic'">
+                <h3>{{ pageTopic ? "话题里还没有作品" : "未找到该话题" }}</h3>
+              </template>
               <template v-else>
                 <h3>故事还没开始</h3>
                 <button class="primary" @click="publish()">记录一个片刻</button>
               </template>
             </div>
-            <div class="photo-grid" v-else>
+            <div class="photo-grid" ref="feedGrid" v-else>
               <article
                 class="moment-card"
                 v-for="p in posts"
                 :key="p.id"
                 :class="{ 'text-moment': !p.media.length }"
               >
+                <button v-if="p.sealed" class="words-cover sealed-cover" :disabled="p.status === 'HIDDEN'" @click="detail(p)">
+                  <CalendarDays :size="24" />
+                  <h3>封存中的时光胶囊</h3>
+                  <p><time :datetime="p.unlockAt">{{ openingTime(p.unlockAt) }}</time> 开启</p>
+                </button>
                 <button
                   class="photo-cover"
-                  v-if="p.media.length"
+                  v-else-if="p.media.length"
                   :disabled="p.status === 'HIDDEN'"
                   @click="detail(p)"
                   :aria-label="'查看：' + p.title"
@@ -1127,11 +1500,12 @@ onMounted(async () => {
                 </button>
                 <div class="moment-card-bottom">
                   <div class="card-author">
-                    <span class="small-avatar">{{ p.author.slice(0, 1) }}</span
+                    <span class="small-avatar">{{ avatarInitial(p.author) }}</span
                     ><span>{{ p.author }}</span>
                   </div>
                   <span>{{ date(p.created_at) }}</span
                   ><button
+                    v-if="!p.sealed"
                     @click="detail(p)"
                     :disabled="p.status === 'HIDDEN'"
                     :aria-label="'查看 ' + p.commentCount + ' 条评论'"
@@ -1140,16 +1514,17 @@ onMounted(async () => {
                   </button>
                 </div>
                 <div class="own-actions" v-if="view === 'mine'">
-                  <span>{{ p.status === "HIDDEN" ? "已下架" : "已发布" }}</span
-                  ><button v-if="p.status === 'PUBLISHED'" @click="publish(p)">
-                    <PencilLine :size="13" />编辑</button
-                  ><button class="danger" @click="removePost(p)">
-                    <Trash2 :size="13" />删除
-                  </button>
+                  <span>{{ p.status === "HIDDEN" ? "已下架" : "已发布" }}</span>
+                  <div>
+                    <button v-if="!p.sealed && p.status === 'PUBLISHED'" @click="publish(p)">
+                      <PencilLine :size="13" />编辑</button>
+                    <button class="danger" @click="removePost(p)">
+                      <Trash2 :size="13" />删除</button>
+                  </div>
                 </div>
               </article>
             </div>
-            <div class="pagination" v-if="!invalidDateRange && feedTotal > pageSize">
+            <div class="pagination" v-if="!invalidDateRange && !feedError && feedTotal > pageSize">
               <button
                 :disabled="feedLoading || page === 1"
                 @click="
@@ -1172,11 +1547,10 @@ onMounted(async () => {
               </button>
             </div>
           </section>
-          <aside class="community-sidebar">
+          <aside v-if="view !== 'topic'" class="community-sidebar">
             <section class="side-section">
               <div class="side-heading">
                 <h2>本期主题</h2>
-                <span>OPEN CALL</span>
               </div>
               <button
                 class="topic-photo"
@@ -1184,7 +1558,7 @@ onMounted(async () => {
                 :key="t.id"
                 @click="chooseTopic(t)"
               >
-                <img src="/images/campus-sunset.png" alt="主题封面" />
+                <img src="/images/library-cover.webp" alt="" loading="lazy" />
                 <div>
                   <h3>{{ t.title }}</h3>
                   <p>{{ t.description }}</p>
@@ -1226,7 +1600,13 @@ onMounted(async () => {
           </aside>
         </div>
       </template>
-      <div v-if="modal === 'editor'" class="editor-landscape">
+      <section v-if="workspaceCheck" class="state" aria-live="polite">
+        <p v-if="workspaceCheck.error" class="error">{{ workspaceCheck.error }}</p>
+        <p v-else>正在确认作品是否可见…</p>
+        <button v-if="workspaceCheck.error" class="primary" @click="resumePage">重新检查</button>
+        <button class="secondary" @click="canLeavePhoto() && closePage()">返回列表</button>
+      </section>
+      <div v-if="modal === 'editor' && !workspaceCheck" class="editor-landscape">
         <div class="editor-layout">
           <section class="editor-card">
             <div class="editor-heading">
@@ -1241,7 +1621,7 @@ onMounted(async () => {
                 >草稿已保存 {{ draftSaved }}</span
               >
             </div>
-            <form @submit.prevent="save">
+            <form @submit.prevent="save" :inert="busy" :aria-busy="busy">
               <div
                 class="media-drop"
                 @dragover.prevent
@@ -1317,7 +1697,7 @@ onMounted(async () => {
                     v-model="editor.tags"
                     placeholder="校园，日常，旅行（最多 5 个）" /></label
                 ><label class="form-field"
-                  >参与主题<select v-model="editor.topicId">
+                  >参与主题<select v-model="editor.topicId" :disabled="view === 'topic' && !editor.id">
                     <option value="">自由记录</option>
                     <option v-for="t in topics" :key="t.id" :value="t.id">
                       {{ t.title }}
@@ -1325,14 +1705,28 @@ onMounted(async () => {
                   </select></label
                 >
               </div>
+              <div class="capsule-fields">
+                <label><input type="checkbox" v-model="editor.capsule" /> 存为时光胶囊</label>
+                <label v-if="editor.capsule" class="form-field">开启时间（本地时间）
+                  <input type="datetime-local" v-model="editor.unlockLocal" required />
+                </label>
+              </div>
               <p v-if="error" role="alert" class="error">{{ error }}</p>
+              <button
+                v-if="editor.createAttempt && !busy"
+                type="button"
+                class="secondary"
+                @click="discardSubmission"
+              >放弃这次投稿，另写一条</button>
               <div class="editor-bottom">
-                <span><Globe :size="18" />公开 <small>所有人可见</small></span>
+                <span v-if="editor.capsule"><CalendarDays :size="18" />定时公开</span>
+                <span v-else><Globe :size="18" />公开 <small>所有人可见</small></span>
                 <div>
                   <button
                     v-if="!editor.id"
                     type="button"
                     class="secondary"
+                    :disabled="busy"
                     @click="saveDraft()"
                   >
                     <Save :size="16" />存为草稿</button
@@ -1370,48 +1764,45 @@ onMounted(async () => {
           </aside>
         </div>
       </div>
-      <div class="detail-page" v-if="modal === 'detail' && selected">
-        <button class="back-link" @click="closePage()">
-          <ArrowLeft :size="19" />返回片刻广场
+      <div class="detail-page" v-if="modal === 'detail' && selected && !workspaceCheck">
+        <button class="back-link" @click="canLeavePhoto() && closePage()">
+          <ArrowLeft :size="19" />{{ view === "topic" ? "返回话题" : view === "mine" ? "返回我的回忆" : "返回片刻广场" }}
         </button>
-        <div class="detail-layout">
-          <section class="gallery-column">
-            <div class="main-media" v-if="activeMedia">
-              <img
+        <section class="sealed-detail" v-if="selected.sealed">
+          <CalendarDays :size="30" />
+          <h1>封存中的时光胶囊</h1>
+          <p><time :datetime="selected.unlockAt">{{ openingTime(selected.unlockAt) }}</time> 开启</p>
+          <button class="secondary" @click="refreshDetail(selected.id, true)">刷新开启状态</button>
+          <button v-if="selected.user_id === user?.id" class="danger" @click="removePost(selected)">删除胶囊</button>
+        </section>
+        <div class="detail-layout" :class="{ 'text-detail': !selected.media.length }" v-else>
+          <section v-if="selected.media.length" class="gallery-column">
+            <PhotoNotes v-if="photoViewer && activeMedia?.type === 'image'" :key="activeMedia.id" v-model:draft="photoDraft" v-model:view-state="photoViewState"
+              :post-id="selected.id" :photo="activeMedia" :src="mediaUrl(activeMedia)" :title="selected.title"
+              :photo-number="mediaIndex + 1" :photo-count="selected.media.length"
+              :return-to-comment="Boolean(photoViewer.originCommentId)" :checking-origin="checkingCommentOrigin === photoViewer"
+              :focus-request="photoViewer.mediaId === activeMedia.id ? photoViewer : null" :user="user" :session="token"
+              :version="photoNotesVersion" :request="api" :need-login="needLogin" :on-change="photoNoteChanged" @unavailable="photoUnavailable"
+              @close="closePhotoNotes" />
+            <div class="main-media" v-else-if="activeMedia">
+              <button ref="photoEntry" class="open-photo-notes"
                 v-if="activeMedia.type === 'image'"
-                :src="mediaUrl(activeMedia)"
-                :alt="selected.title"
-              /><video
-                v-else
-                :src="mediaUrl(activeMedia)"
-                controls
-                autoplay
-              /><template v-if="selected.media.length > 1"
-                ><button
-                  class="gallery-prev"
-                  aria-label="上一张图片"
-                  @click="
-                    mediaIndex =
-                      (mediaIndex - 1 + selected.media.length) %
-                      selected.media.length
-                  "
-                >
-                  <ChevronLeft /></button
-                ><button
-                  class="gallery-next"
-                  aria-label="下一张图片"
-                  @click="mediaIndex = (mediaIndex + 1) % selected.media.length"
-                >
-                  <ChevronRight /></button
-                ><span class="gallery-count"
-                  >{{ mediaIndex + 1 }} / {{ selected.media.length }}</span
-                ></template
-              >
-            </div>
-            <div v-else class="reading-note">
-              <Quote :size="40" />
-              <p>{{ selected.body }}</p>
-              <small>A MOMENT IN WORDS</small>
+                aria-label="打开照片留言" :aria-description="activeMedia.noteCount != null ? activeMedia.noteCount + ' 条留言' : undefined" @click="openPhotoNotes(activeMedia.id)">
+                <img :src="mediaUrl(activeMedia)" :alt="selected.title" />
+                <span><MessageCircle :size="15" /> 照片留言{{ activeMedia.noteCount != null ? ' · ' + activeMedia.noteCount + ' 条' : '' }}</span>
+              </button>
+              <video v-else :src="mediaUrl(activeMedia)" controls autoplay />
+              <div v-if="selected.media.length > 1" class="gallery-controls">
+                <button class="gallery-prev" aria-label="上一张图片"
+                  @click="mediaIndex = (mediaIndex - 1 + selected.media.length) % selected.media.length">
+                  <ChevronLeft :size="18" />
+                </button>
+                <span class="gallery-count">{{ mediaIndex + 1 }} / {{ selected.media.length }}</span>
+                <button class="gallery-next" aria-label="下一张图片"
+                  @click="mediaIndex = (mediaIndex + 1) % selected.media.length">
+                  <ChevronRight :size="18" />
+                </button>
+              </div>
             </div>
             <div class="gallery-thumbs" v-if="selected.media.length > 1">
               <button
@@ -1419,19 +1810,23 @@ onMounted(async () => {
                 :key="m.id"
                 :class="{ active: mediaIndex === i }"
                 :aria-label="'查看第 ' + (i + 1) + ' 个媒体'"
-                @click="mediaIndex = i"
+                :aria-description="m.noteCount != null ? m.noteCount + ' 条照片留言' : undefined"
+                :aria-pressed="mediaIndex === i"
+                @click="chooseGalleryItem(i)"
               >
                 <img
                   v-if="m.type === 'image'"
                   :src="mediaUrl(m)"
                   alt="缩略图"
                 /><Film v-else />
+                <span v-if="m.noteCount > 0" class="thumb-note-count" aria-hidden="true"><MessageCircle :size="12" />{{ m.noteCount }}</span>
               </button>
             </div>
           </section>
           <section class="story-column">
+            <h1>{{ selected.title }}</h1>
             <div class="story-author">
-              <span class="avatar">{{ selected.author.slice(0, 1) }}</span>
+              <span class="avatar">{{ avatarInitial(selected.author) }}</span>
               <div>
                 <b>{{ selected.author }}</b
                 ><small>{{
@@ -1461,9 +1856,8 @@ onMounted(async () => {
                 </div>
               </div>
             </div>
-            <h1>{{ selected.title }}</h1>
-            <p class="story-body">{{ selected.body }}</p>
-            <div class="story-tags">
+            <p v-if="selected.body" class="story-body" :class="{ 'reading-note': !selected.media.length }">{{ selected.body }}</p>
+            <div v-if="selected.tags.length" class="story-tags">
               <button
                 v-for="t in selected.tags"
                 :key="t"
@@ -1515,8 +1909,8 @@ onMounted(async () => {
               </h2>
             </div>
             <div class="comment-list">
-              <div class="comment-row" v-for="c in comments" :key="c.id">
-                <span class="small-avatar">{{ c.author.slice(0, 1) }}</span>
+              <div class="comment-row" v-for="c in comments" :key="c.id" :class="{ 'returned-comment': returnedCommentId === c.id }">
+                <span class="small-avatar">{{ avatarInitial(c.author) }}</span>
                 <div class="comment-copy">
                   <div>
                     <b>{{ c.author }}</b
@@ -1527,6 +1921,8 @@ onMounted(async () => {
                     ><small>{{ date(c.created_at) }}</small>
                   </div>
                   <p>{{ c.body }}</p>
+                  <button v-if="photoNumbers[c.mediaId]" :id="'locate-photo-comment-' + c.id" type="button" class="subtle"
+                    @click="openPhotoNotes(c.mediaId, c.id)">定位到照片<span v-if="selected.media.length > 1"> · 第 {{ photoNumbers[c.mediaId] }} 张</span></button>
                 </div>
                 <button
                   v-if="c.user_id === user?.id || user?.role === 'ADMIN'"
@@ -1609,6 +2005,10 @@ onMounted(async () => {
           </div>
           <p v-if="error" class="error">{{ error }}</p>
           <div v-if="loading" class="state">加载中…</div>
+          <div v-else-if="adminLoadError" class="state" role="alert">
+            <p class="error">{{ adminLoadError }}</p>
+            <button class="primary" @click="loadAdmin()">重新加载</button>
+          </div>
           <template v-else-if="adminTab === 'overview' && stats">
             <div class="stat-grid">
               <div
@@ -1693,8 +2093,13 @@ onMounted(async () => {
                   <tr v-for="r in adminRows">
                     <td>#{{ r.id }}</td>
                     <td>
-                      <b>{{ r.title || r.username }}</b
+                      <template v-if="r.sealed">
+                        <b>封存中的时光胶囊</b>
+                        <small>{{ openingTime(r.unlockAt) }} 开启</small>
+                      </template>
+                      <template v-else><b>{{ r.title || r.username }}</b
                       ><small>{{ r.author || r.nickname }}</small>
+                      </template>
                     </td>
                     <td>
                       <span class="status">{{

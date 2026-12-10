@@ -5,6 +5,7 @@ Page({
     username: "",
     nickname: "",
     password: "",
+    confirmPassword: "",
     error: "",
     busy: false,
   },
@@ -16,10 +17,14 @@ Page({
   },
   toggle() {
     if (this.data.busy) return;
-    this.setData({ register: !this.data.register, error: "" });
+    this.setData({ register: !this.data.register, confirmPassword: "", error: "" });
   },
   async submit() {
     if (this.unloaded || this.data.busy) return;
+    if (this.data.register && this.data.password !== this.data.confirmPassword) {
+      this.setData({ error: "两次输入的密码不一致" });
+      return;
+    }
     this.setData({ busy: true, error: "" });
     try {
       const b = await a.request(
@@ -36,7 +41,8 @@ Page({
       wx.setStorageSync("moment-token", b.token);
       wx.setStorageSync("moment-user", b.user);
       getApp().globalData.user = b.user;
-      wx.navigateBack();
+      if (this.data.register) wx.switchTab({ url: "/pages/home/home" });
+      else wx.navigateBack();
     } catch (e) {
       if (!this.unloaded) this.setData({ error: e.message });
     } finally {

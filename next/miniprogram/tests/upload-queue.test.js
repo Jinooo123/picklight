@@ -212,3 +212,33 @@ test("恢复本地附件时中断的上传变为可重试失败状态", () => {
   assert.equal(queue.retry(id), true);
   assert.equal(calls.length, 1);
 });
+
+test("失效本地附件可恢复为不可重试失败项，草稿导出保持五字段契约", () => {
+  const uploads = [];
+  const queue = new UploadQueue({
+    uploadFile(options) { uploads.push(options); return task(); },
+  });
+  queue.restore([{
+    id: null,
+    type: "image",
+    url: "",
+    localPath: "",
+    status: "failed",
+    error: "本地附件已失效，请移除后重新选择图片或视频",
+    retryable: false,
+  }], { autoUpload: true });
+
+  const item = queue.snapshot()[0];
+  assert.equal(item.status, "failed");
+  assert.equal(item.retryable, false);
+  assert.equal(queue.retry(item.clientId), false);
+  assert.equal(queue.retryFailed(), 0);
+  assert.equal(uploads.length, 0);
+  assert.deepEqual(queue.attachments(), [{
+    id: null,
+    type: "image",
+    url: "",
+    localPath: "",
+    status: "failed",
+  }]);
+});

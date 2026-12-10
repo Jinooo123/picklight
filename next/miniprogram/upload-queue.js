@@ -100,7 +100,13 @@ class UploadQueue {
   }
 
   attachments() {
-    return this.snapshot().map(({ clientId, order, progress, error, size, ...attachment }) => attachment);
+    return this.snapshot().map(item => ({
+      id: item.id || null,
+      type: item.type,
+      url: item.url || "",
+      localPath: item.localPath || "",
+      status: item.status,
+    }));
   }
 
   mediaIds() {
@@ -127,6 +133,7 @@ class UploadQueue {
       attempt: 0,
       task: null,
       removed: false,
+      retryable: true,
     }));
     this.items.push(...added);
     this.changed();
@@ -163,7 +170,7 @@ class UploadQueue {
 
   retry(clientId) {
     const item = this.find(clientId);
-    if (!item || item.status !== STATUSES.FAILED) return false;
+    if (!item || item.status !== STATUSES.FAILED || item.retryable === false) return false;
     item.attempt += 1;
     item.status = STATUSES.PENDING;
     item.progress = 0;
@@ -176,7 +183,7 @@ class UploadQueue {
   retryFailed() {
     let count = 0;
     for (const item of this.items) {
-      if (!item.removed && item.status === STATUSES.FAILED) {
+      if (!item.removed && item.status === STATUSES.FAILED && item.retryable !== false) {
         item.attempt += 1;
         item.status = STATUSES.PENDING;
         item.progress = 0;
@@ -199,7 +206,7 @@ class UploadQueue {
       const type = attachment && attachment.type;
       if (type !== "image" && type !== "video") throw new Error("附件类型无效");
       const uploaded = Number.isInteger(attachment.id) && attachment.id > 0;
-      if (!uploaded && !attachment.localPath) throw new Error("本地附件路径无效");
+      if (!uploaded && !attachment.localPath && attachment.retryable !== false) throw new Error("本地附件路径无效");
       let status = uploaded ? STATUSES.UPLOADED : attachment.status;
       let error = attachment.error || "";
       if (!uploaded && status === STATUSES.UPLOADING) {
@@ -223,6 +230,7 @@ class UploadQueue {
         attempt: 0,
         task: null,
         removed: false,
+        retryable: attachment.retryable !== false,
       };
     });
     validateRestoredItems(restored);

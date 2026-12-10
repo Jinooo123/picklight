@@ -1,43 +1,76 @@
-<view class="page editor-page">
-  <view class="eyebrow">CAPTURE THE ORDINARY</view>
-  <view class="heading">今天，想留下什么？</view>
-  <view class="field"><view class="label">给片刻起个名字</view><input value="{{title}}" data-key="title" bindinput="input" maxlength="60" placeholder="下课以后，去看一场日落"/></view>
-  <view class="field"><view class="label">此刻的故事</view><textarea value="{{body}}" data-key="body" bindinput="input" maxlength="2000" placeholder="不用写得很特别，真实就很好。"/></view>
-
+<view wx:if="{{checkingEdit}}" class="page" aria-live="polite">
+  <view class="notice">{{editCheckError || "正在确认片刻状态…"}}</view>
+  <button wx:if="{{editCheckError}}" class="secondary" bindtap="onShow">重新检查</button>
+</view>
+<view wx:else class="page editor-page">
+  <view class="eyebrow" wx:if="{{!topicForm}}">CAPTURE THE ORDINARY</view>
+  <view class="heading">{{topicForm ? '添加回忆' : (id ? '编辑这个片刻' : '今天，想留下什么？')}}</view>
+  <button class="secondary" bindtap="toggleBox" disabled="{{busy || uploading || published}}">本机草稿箱（{{drafts.length}}）</button>
+  <view wx:if="{{boxOpen}}" class="card">
+    <view wx:if="{{!drafts.length}}" class="notice">写下内容后会自动保存到当前账号。</view>
+    <view wx:for="{{drafts}}" wx:key="key" class="row">
+      <button class="secondary" bindtap="restore" data-key="{{item.key}}" disabled="{{busy || uploading}}">{{item.label}}</button>
+      <button size="mini" class="danger" bindtap="deleteDraft" data-key="{{item.key}}" disabled="{{busy || uploading}}">删除</button>
+    </view>
+    <button bindtap="newDraft" disabled="{{busy || uploading}}">写另一篇</button>
+  </view>
+  <view class="field">
+    <view class="label">给片刻起个名字</view>
+    <input value="{{title}}" data-key="title" bindinput="input" maxlength="60" disabled="{{busy}}" placeholder="{{topicForm ? '选填，默认使用话题名称' : '下课以后，去看一场日落'}}" />
+  </view>
+  <view class="field">
+    <view class="label">此刻的故事</view>
+    <textarea value="{{body}}" data-key="body" bindinput="input" maxlength="2000" disabled="{{busy}}" placeholder="不用写得很特别，真实就很好。" />
+  </view>
   <view class="media-heading">
     <view><view class="label">图片 / 视频</view><view class="notice media-rule">JPEG、PNG 单张不超过10MB；MP4 不超过30MB。最多9张图片或单独1个视频，不能混发。</view></view>
     <view class="media-count">{{media.length}} / {{mediaLimit}}</view>
   </view>
   <view class="media-actions">
-    <button class="secondary compact" bindtap="chooseImages" disabled="{{busy||!canAddImage}}">相册图片</button>
-    <button class="secondary compact" bindtap="takePhoto" disabled="{{busy||!canAddImage}}">相机拍照</button>
-    <button class="secondary compact" bindtap="chooseVideo" disabled="{{busy||!canAddVideo}}">相册视频</button>
+    <button class="secondary compact" bindtap="chooseImages" disabled="{{busy||published||!canAddImage}}">相册图片</button>
+    <button class="secondary compact" bindtap="takePhoto" disabled="{{busy||published||!canAddImage}}">相机拍照</button>
+    <button class="secondary compact" bindtap="chooseVideo" disabled="{{busy||published||!canAddVideo}}">相册视频</button>
   </view>
-
   <view class="media-list" wx:if="{{media.length}}">
     <view class="media-item status-{{item.status}}" wx:for="{{media}}" wx:key="clientId">
       <view class="media-preview-wrap">
-        <image wx:if="{{item.type === 'image'}}" class="media-preview" src="{{item.previewUrl}}" mode="aspectFill" bindtap="previewImage" data-url="{{item.previewUrl}}"/>
-        <video wx:else class="media-preview" src="{{item.previewUrl}}" controls show-center-play-btn/>
+        <image wx:if="{{item.type === 'image'}}" class="media-preview" src="{{item.previewUrl}}" mode="aspectFill" bindtap="previewImage" data-url="{{item.previewUrl}}" />
+        <video wx:else class="media-preview" src="{{item.previewUrl}}" controls show-center-play-btn />
         <view class="order-badge">{{item.position}}</view>
         <view class="video-badge" wx:if="{{item.type === 'video'}}">MP4 视频</view>
       </view>
       <view class="media-info">
         <view class="media-state-row"><text class="state-text">{{item.statusText}}</text><text class="progress-text">{{item.progress}}%</text></view>
-        <progress percent="{{item.progress}}" stroke-width="4" activeColor="#c8491b" backgroundColor="#ece6e1"/>
+        <progress percent="{{item.progress}}" stroke-width="4" activeColor="#c8491b" backgroundColor="#ece6e1" />
         <view class="media-error" wx:if="{{item.error}}">{{item.error}}</view>
         <view class="item-actions">
-          <button wx:if="{{item.status === 'failed'}}" class="mini retry" bindtap="retryUpload" data-client-id="{{item.clientId}}">重试</button>
+          <button wx:if="{{item.status === 'failed' && item.retryable !== false}}" class="mini retry" bindtap="retryUpload" data-client-id="{{item.clientId}}">重试</button>
           <button wx:if="{{item.status === 'uploading'}}" class="mini secondary" bindtap="cancelUpload" data-client-id="{{item.clientId}}">取消</button>
-          <button class="mini secondary" bindtap="removeMedia" data-client-id="{{item.clientId}}">移除</button>
+          <button class="mini secondary" bindtap="removeMedia" data-client-id="{{item.clientId}}" disabled="{{busy||published}}">移除</button>
         </view>
       </view>
     </view>
   </view>
-  <button wx:if="{{failedCount > 1}}" class="secondary retry-all" bindtap="retryFailed">重试全部失败项（{{failedCount}}）</button>
-
-  <view class="field"><view class="label">标签</view><input value="{{tags}}" data-key="tags" bindinput="input" placeholder="校园，光影（最多5个）"/></view>
-  <view class="field"><view class="label">参与主题</view><picker range="{{topics}}" range-key="title" value="{{topicIndex}}" bindchange="topic">{{topics[topicIndex].title}}</picker></view>
+  <button wx:if="{{failedCount > 1}}" class="secondary retry-all" bindtap="retryFailed" disabled="{{busy||published}}">重试全部失败项（{{failedCount}}）</button>
+  <view class="field"><view class="label">标签</view><input value="{{tags}}" data-key="tags" bindinput="input" disabled="{{busy}}" placeholder="校园，光影（最多5个）" /></view>
+  <view class="field">
+    <view class="label">参与主题</view>
+    <text wx:if="{{topicForm}}">{{topicTitle || '正在读取话题…'}}</text>
+    <picker wx:else range="{{topics}}" range-key="title" value="{{topicIndex}}" bindchange="topic" disabled="{{busy}}">{{topics[topicIndex].title}}</picker>
+  </view>
+  <view class="field">
+    <label>时光胶囊 <switch class="capsule-toggle" checked="{{capsule}}" bindchange="setCapsule" disabled="{{busy}}" /></label>
+    <block wx:if="{{capsule}}">
+      <view class="label">开启时间（本地时间）</view>
+      <view class="row">
+        <picker class="unlock-date" mode="date" value="{{unlockDate}}" bindchange="input" data-key="unlockDate" disabled="{{busy}}">{{unlockDate}}</picker>
+        <picker class="unlock-time" mode="time" value="{{unlockTime}}" bindchange="input" data-key="unlockTime" disabled="{{busy}}">{{unlockTime}}</picker>
+      </view>
+    </block>
+  </view>
   <view class="error" wx:if="{{error}}">{{error}}</view>
-  <button bindtap="save" loading="{{busy}}" disabled="{{busy}}">{{id ? '保存修改' : '发布这个片刻'}}</button>
+  <button class="secondary" wx:if="{{topicForm && !topicTitle && error}}" bindtap="onShow">重新加载话题</button>
+  <button class="secondary" wx:if="{{canDiscardSubmission}}" bindtap="discardSubmission" disabled="{{busy || uploading}}">放弃这次投稿，另写一条</button>
+  <button wx:if="{{published}}" bindtap="returnToTopic">返回话题</button>
+  <button wx:else class="save-post" bindtap="save" loading="{{busy}}" disabled="{{busy || (topicForm && !topicTitle)}}">{{id ? '保存修改' : topicForm ? '发布回忆' : '发布这个片刻'}}</button>
 </view>
