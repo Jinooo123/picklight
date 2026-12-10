@@ -32,14 +32,23 @@ Component({
     role: String,
   },
   data: {
-    photos: [], index: 0, notes: [], markers: [], totalNotes: 0, markersVisible: true,
+    photos: [], index: 0, notes: [], markers: [], totalNotes: 0, markersVisible: false,
     ...emptyFilters, ...emptySelection,
     ...emptyDraft, bounds: null, loading: false, saving: false,
     error: "", imageError: false,
+    pulses: [], savedId: 0,
   },
   observers: {
     "postId, mediaId, media, userId, focusId": function () {
       if (this.mounted) this.showPhoto();
+    },
+    "pulses, bounds": function (pulses, bounds) {
+      clearTimeout(this.pulseTimer);
+      if (!pulses.length || !bounds || !this.mounted) return;
+      const key = pulses[0].key;
+      this.pulseTimer = setTimeout(() => {
+        if (this.mounted && this.data.pulses[0]?.key === key) this.setData({ pulses: [] });
+      }, 1500);
     },
     "body, writeState": function (body, writeState) {
       const protect = !!body.trim() && !writeState;
@@ -56,6 +65,7 @@ Component({
     },
     detached() {
       this.mounted = false;
+      clearTimeout(this.pulseTimer);
       if (this.backAlertEnabled) wx.disableAlertBeforeUnload?.({});
     },
   },
@@ -69,7 +79,7 @@ Component({
         this.naturalSize = null;
         this.pointRequest = null;
         this.allNotes = [];
-        this.setData({ photos: [], notes: [], markers: [], totalNotes: 0, selected: null, pointMembers: [], bounds: null, picking: false, focusInput: false, loading: false, error: "" });
+        this.setData({ photos: [], notes: [], markers: [], totalNotes: 0, selected: null, pointMembers: [], pulses: [], savedId: 0, bounds: null, picking: false, focusInput: false, loading: false, error: "" });
         return;
       }
       const view = [this.data.postId, this.data.mediaId, this.data.userId].join("/");
@@ -82,6 +92,9 @@ Component({
         if (changedFocus && this.pendingFocus) return this.readNotes();
         return;
       }
+      const reader = [this.data.postId, this.data.userId].join("/");
+      const markersVisible = this.reader === reader && this.data.markersVisible;
+      this.reader = reader;
       this.currentView = view;
       this.naturalSize = null;
       this.pointRequest = null;
@@ -91,8 +104,8 @@ Component({
         this.activeWrite = null;
       }
       this.setData({
-        photos, index, notes: [], markers: [], totalNotes: 0, selected: null, pointMembers: [], bounds: null, imageError: false, loading: true, error: "",
-        ...(changedPhoto ? { ...emptyDraft, ...emptyFilters, ...emptySelection, selectedId: this.pendingFocus, saving: false, markersVisible: true } : {}),
+        photos, index, notes: [], markers: [], totalNotes: 0, selected: null, pointMembers: [], pulses: [], savedId: 0, bounds: null, imageError: false, loading: true, error: "",
+        ...(changedPhoto ? { ...emptyDraft, ...emptyFilters, ...emptySelection, selectedId: this.pendingFocus, saving: false, markersVisible } : {}),
       });
       return this.readNotes();
     },
@@ -124,7 +137,7 @@ Component({
       } catch (e) {
         if (!current()) return;
         this.allNotes = [];
-        this.setData({ notes: [], markers: [], totalNotes: 0, selected: null, pointMembers: [], picking: false, focusInput: false, error: e.message });
+        this.setData({ notes: [], markers: [], totalNotes: 0, selected: null, pointMembers: [], pulses: [], picking: false, focusInput: false, error: e.message });
         if (e.statusCode === 404) this.triggerEvent("unavailable");
       } finally {
         if (this.mounted && this.read === read) this.setData({ loading: false });
@@ -132,6 +145,10 @@ Component({
     },
     retry() {
       return this.readNotes();
+    },
+    pulseAt({ x, y }) {
+      this.pulseSequence = (this.pulseSequence || 0) + 1;
+      return [{ key: this.pulseSequence, x, y }];
     },
     updateList(changes = {}, revealId = 0) {
       const all = this.allNotes || [];
@@ -148,7 +165,8 @@ Component({
         return { x, y, id, number, author, count: members.length };
       });
       this.setData({ query: options.query, mine: options.mine, oldest: options.oldest, notes, markers, totalNotes: all.length,
-        ...selectionIn(notes, revealId || this.data.selectedId), ...(focus ? { markersVisible: true } : {}) });
+        ...selectionIn(notes, revealId || this.data.selectedId),
+        pulses: focus ? this.pulseAt(focus) : [] });
     },
     searchNotes(e) {
       this.updateList({ query: e.detail.value });
@@ -172,7 +190,7 @@ Component({
       if (Number(e.currentTarget.dataset.id) !== this.data.mediaId) return;
       this.naturalSize = null;
       this.pointRequest = null;
-      this.setData({ imageError: true, bounds: null, picking: false });
+      this.setData({ imageError: true, bounds: null, picking: false, pulses: [] });
     },
     retryImage() {
       this.setData({ imageError: false });
@@ -242,7 +260,7 @@ Component({
     togglePicking() {
       if (!this.canPlace() || !api.login()) return;
       this.pointRequest = null;
-      this.setData({ picking: !this.data.picking, focusInput: false });
+      this.setData({ picking: !this.data.picking, focusInput: false, pulses: [], savedId: 0 });
     },
     tapPhoto(e) {
       if (this.data.picking) this.startNote(e);
@@ -277,7 +295,7 @@ Component({
       if (!this.canPlace() || ![x, y].every(v => Number.isFinite(v) && v >= 0 && v <= 1) || !api.login()) return;
       this.pointRequest = null;
       if (this.data.draft?.x !== x || this.data.draft?.y !== y) this.requestKey = null;
-      this.setData({ ...emptySelection, draft: { x, y }, picking: false, focusInput: true, writeError: "" });
+      this.setData({ ...emptySelection, draft: { x, y }, pulses: this.pulseAt({ x, y }), savedId: 0, picking: false, focusInput: true, writeError: "" });
     },
     blurInput() {
       this.setData({ focusInput: false });
@@ -293,7 +311,7 @@ Component({
       this.pointRequest = null;
       this.forgetPending();
       this.requestKey = null;
-      this.setData({ ...emptyDraft, picking });
+      this.setData({ ...emptyDraft, pulses: [], picking });
     },
     selectNote(e) {
       if (this.data.saving) return;
@@ -304,10 +322,10 @@ Component({
     showNote(selected) {
       if (!selected) return;
       this.pointRequest = null;
-      this.setData({ ...selectionIn(this.data.notes, selected.id), markersVisible: true, picking: false, focusInput: false });
+      this.setData({ ...selectionIn(this.data.notes, selected.id), pulses: this.pulseAt(selected), savedId: 0, picking: false, focusInput: false });
     },
     toggleMarkers() {
-      this.setData({ markersVisible: !this.data.markersVisible });
+      this.setData({ markersVisible: !this.data.markersVisible, pulses: [] });
     },
     stepNote(e) {
       const { notes, selectedPosition } = this.data;
@@ -338,7 +356,7 @@ Component({
         if (pendingWrites.get(scope) === command) pendingWrites.delete(scope);
         this.requestKey = null;
         this.pendingFocus = saved?.id || 0;
-        this.setData({ ...emptyDraft, ...emptySelection, markersVisible: true });
+        this.setData({ ...emptyDraft, ...emptySelection, pulses: [], savedId: this.pendingFocus });
         this.triggerEvent("changed");
         await this.readNotes();
       } catch (error) {

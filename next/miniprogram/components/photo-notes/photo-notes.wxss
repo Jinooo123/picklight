@@ -32,6 +32,10 @@
 }
 .photo-toolbar { justify-content: space-between; gap: 20rpx; padding-bottom: 20rpx; }
 .photo-heading { gap: 16rpx; }
+.photo-toolbar, .photo-controls { flex-wrap: wrap; }
+.photo-switch { margin-left: auto; }
+.photo-heading, .photo-switch, .note-pager, .photo-controls .control, .photo-back,
+.photo-index, .character-count, .note-count, .pager-position { white-space: nowrap; flex-shrink: 0; }
 .photo-title, .notes-heading { font-family: "Songti SC", "Noto Serif CJK SC", serif; font-weight: 600; }
 .photo-title { font-size: 44rpx; letter-spacing: 1rpx; line-height: 1.15; }
 .photo-index { padding-left: 14rpx; border-left: 2rpx solid #cac9bb; color: #57675e; font-size: 24rpx; font-variant-numeric: tabular-nums; }
@@ -43,7 +47,7 @@
 /* 标记以照片坐标为中心，四边留出半个标记和选中轮廓的空间。 */
 .photo-stage {
   position: relative;
-  margin: calc(25rpx + 5px) calc(36rpx + 5px);
+  margin: 20px;
   height: 560rpx;
   max-height: 48vh;
   min-height: 210rpx;
@@ -51,33 +55,23 @@
 .photo-image { display: block; width: 100%; height: 100%; }
 .photo-surface, .image-error { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
 .photo-notes .image-error { padding: 0 28rpx; border: 1px solid #88a398; color: #fff; background: #243d37; }
-.photo-notes .photo-marker, .draft-marker {
-  box-sizing: border-box;
-  position: absolute;
-  transform: translate(-50%, -50%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  min-width: 50rpx;
-  height: 50rpx;
-  min-height: 0;
-  border-radius: 100rpx;
-  border: 2px solid #fcfaf1;
-  background: #243d37;
-  color: white;
-  box-shadow: 0 1px 4px #13231fcc;
-  font: 700 24rpx/1 sans-serif;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+.draft-marker, .point-pulse {
+  position: absolute; box-sizing: border-box; transform: translate(-50%, -50%);
 }
-.photo-notes .photo-marker.active, .draft-marker {
-  z-index: 1;
-  background: #ad4b2e;
-  box-shadow: 0 0 0 3px #edb68b, 0 2px 6px #152822;
+.photo-notes .photo-marker {
+  position: absolute; width: 40px; height: 40px; margin: -20px 0 0 -20px;
+  padding: 0; background: transparent; border-radius: 50%;
 }
-.draft-marker { border-style: dashed; }
-.draft-marker, .picking .photo-marker { pointer-events: none; }
+.marker-ring, .draft-marker, .point-pulse {
+  width: 14px; height: 14px; box-sizing: border-box; pointer-events: none;
+  border: 2px solid #fff8e9; border-radius: 50%; box-shadow: 0 0 0 1px #24332ee6;
+}
+.photo-marker.active .marker-ring, .draft-marker, .point-pulse { border-color: #ffd3a8; }
+/* 相邻透明点击区重叠时，优先命中手指下可见的小圈。 */
+.photo-marker .marker-ring { position: relative; z-index: 1; pointer-events: auto; }
+.draft-marker { width: 18px; height: 18px; z-index: 1; border-style: dashed; }
+.point-pulse { z-index: 2; width: 22px; height: 22px; }
+.draft-marker, .picking .photo-marker, .picking .marker-ring { pointer-events: none; }
 .photo-surface.picking { box-shadow: inset 0 0 0 2px #edb68b; }
 .marker-bar { min-height: 72rpx; justify-content: space-between; flex-wrap: wrap; column-gap: 8rpx; padding: 0 12rpx; border-top: 1px solid #40524d; }
 .frame-actions, .note-pager { min-width: 0; }
@@ -101,7 +95,9 @@
 .number { display: inline-flex; align-items: center; justify-content: center; align-self: flex-start; flex-shrink: 0; min-width: 44rpx; height: 44rpx; box-sizing: border-box; padding: 0 6rpx; border-radius: 100rpx; background: #e3e8de; color: #30483b; font: 600 23rpx/1 sans-serif; font-variant-numeric: tabular-nums; }
 .selected-row .number, .selected-note .number { background: #ad4b2e; color: white; }
 .note-copy { flex: 1; min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
-.author { color: #263b31; font-size: 26rpx; font-weight: 600; }
+.note-byline { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4rpx 18rpx; }
+.author { min-width: 0; color: #263b31; font-size: 26rpx; font-weight: 600; }
+.saved-label { color: #335540; font-size: 23rpx; white-space: nowrap; }
 .body { margin-top: 5rpx; color: #424e43; font-size: 28rpx; line-height: 1.6; white-space: pre-wrap; }
 .selected-note .body { color: #26382c; font-size: 30rpx; }
 .point-notes { margin-top: 14rpx; }
@@ -115,7 +111,7 @@
 .point-members .point-member.current { border-color: #30483b; background: #30483b; color: white; }
 .photo-notes .same-point { margin-top: 8rpx; padding: 0 18rpx; min-height: 36px; border: 1px solid #c6af98; border-radius: 100rpx; color: #75391f; font-size: 24rpx; }
 .note-compose { margin-top: 16rpx; padding: 20rpx; border: 1px solid #c8c7b8; border-radius: 16rpx; background: #fffdf8; }
-.note-input { box-sizing: border-box; width: 100%; height: 150rpx; padding: 14rpx 16rpx; border: 1px solid #c6cbbe; border-radius: 10rpx; color: #20342e; background: #faf8f2; font-size: 28rpx; }
+.note-input { box-sizing: border-box; width: 100%; height: 150rpx; padding: 14rpx 16rpx; border: 1px solid #c6cbbe; border-radius: 10rpx; color: #20342e; background: #faf8f2; font-size: 28rpx; line-height: 1.6; }
 .compose-controls { justify-content: flex-end; flex-wrap: wrap; gap: 6rpx; margin-top: 14rpx; }
 .character-count { margin-right: auto; color: #627064; font-size: 24rpx; font-variant-numeric: tabular-nums; }
 .note-error { padding: 12rpx 0; color: #8e3522; font-size: 26rpx; }
@@ -133,4 +129,20 @@
 .list-state, .empty-results { margin-top: 14rpx; padding: 24rpx 0; color: #5c695e; font-size: 26rpx; }
 .note-row { align-items: flex-start; gap: 18rpx; padding: 20rpx 10rpx; border-bottom: 1px solid #e1e2d6; }
 .selected-row { border-radius: 10rpx; background: #f4e9dc; }
-.note-row .note-remove { flex-shrink: 0; min-height: 36px; padding: 0 12rpx; color: #91432d; font-size: 24rpx; }
+.note-pressed { background: #eee6da; }
+.note-row .note-remove { margin: -8rpx 0 -4rpx auto; flex-shrink: 0; min-height: 36px; padding: 0 12rpx; color: #91432d; font-size: 24rpx; }
+
+/* 旧基础库或减少动效设置下，选中边框和成功文字仍完整可见。 */
+@media (prefers-reduced-motion: no-preference) {
+  .point-pulse { animation: note-pulse 1500ms ease-out both; }
+  .reading-copy, .note-compose { animation: note-enter 170ms ease-out; }
+}
+@keyframes note-pulse {
+  from { opacity: .8; transform: translate(-50%, -50%) scale(.8); }
+  18%, 75% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(1.12); }
+}
+@keyframes note-enter {
+  from { opacity: .45; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}

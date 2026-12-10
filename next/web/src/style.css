@@ -42,7 +42,7 @@ a:focus-visible {
   outline: 2px solid var(--orange);
   outline-offset: 5px;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled, .open-photo-notes, .note-target) {
   filter: brightness(1.12);
 }
 a {
@@ -1541,8 +1541,16 @@ small {
 .comment-row {
   display: flex;
   gap: 12px;
-  padding: 15px 0;
+  padding: 15px 8px;
   border-bottom: 1px solid #efebe6;
+}
+.comment-row.returned-comment {
+  background-color: #f8efe5;
+  box-shadow: inset 3px 0 #a54e32;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .comment-row.returned-comment { animation: comment-return 360ms ease-out; }
+  @keyframes comment-return { from { background-color: #efd5bd; } }
 }
 .comment-paging {
   display: flex;
@@ -1559,7 +1567,7 @@ small {
   gap: 8px;
   flex-wrap: wrap;
 }
-.comment-copy .subtle { min-height: 36px; padding: 0; color: #94422a; }
+.comment-copy .subtle { min-height: 36px; max-width: 100%; padding: 0; color: #94422a; flex-wrap: wrap; }
 .comment-copy b {
   font-size: 13px;
   overflow-wrap: anywhere;
@@ -1567,6 +1575,8 @@ small {
 .comment-copy small {
   font-size: 10px;
   color: #999;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .comment-copy p {
   font-size: 13px;
@@ -1576,6 +1586,7 @@ small {
   overflow-wrap: anywhere;
 }
 .author-badge {
+  white-space: nowrap;
   border: 1px solid #efaa89;
   color: var(--orange);
   padding: 1px 5px;

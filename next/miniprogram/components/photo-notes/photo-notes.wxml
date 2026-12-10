@@ -17,9 +17,11 @@
         <block wx:if="{{markersVisible}}">
           <button wx:for="{{markers}}" wx:key="id" class="control photo-marker {{selected && selected.x === item.x && selected.y === item.y ? 'active' : ''}}"
             style="left:{{item.x * 100}}%;top:{{item.y * 100}}%" data-id="{{selected && selected.x === item.x && selected.y === item.y ? selectedId : item.id}}"
-            catchtap="selectNote" aria-label="{{item.count > 1 ? '同一位置有 ' + item.count + ' 条留言，点击查看' : '标记' + item.number + '，查看' + item.author + '的留言'}}">{{item.count > 1 ? '×' + item.count : item.number}}</button>
+            catchtap="selectNote" hover-class="none" aria-label="{{item.count > 1 ? '同一位置有 ' + item.count + ' 条留言，点击查看' : '标记' + item.number + '，查看' + item.author + '的留言'}}"><view class="marker-ring" aria-hidden="true"></view></button>
         </block>
-        <view wx:if="{{draft && !loading && !error}}" class="draft-marker" style="left:{{draft.x * 100}}%;top:{{draft.y * 100}}%">＋</view>
+        <view wx:if="{{draft && !loading && !error}}" class="draft-marker" style="left:{{draft.x * 100}}%;top:{{draft.y * 100}}%" aria-hidden="true"></view>
+        <view wx:for="{{pulses}}" wx:key="key" class="point-pulse" aria-hidden="true"
+          style="left:{{item.x * 100}}%;top:{{item.y * 100}}%"></view>
       </view>
     </view>
     <view class="marker-bar">
@@ -38,8 +40,13 @@
   </view>
   <view wx:if="{{selected && !picking}}" class="selected-note">
     <text class="number">{{selectedNumber}}</text>
-    <view class="note-copy"><text class="author">{{selected.author}}</text>
-      <view class="body">{{selected.body}}</view>
+    <view class="note-copy">
+      <view wx:for="{{[selected]}}" wx:key="id" wx:for-item="note" class="reading-copy">
+        <view class="note-byline"><text class="author">{{note.author}}</text>
+          <text wx:if="{{savedId === note.id}}" class="saved-label">✓ 留言已保存</text>
+        </view>
+        <view class="body">{{note.body}}</view>
+      </view>
       <view wx:if="{{pointMembers.length > 1}}" class="point-notes">
         <text class="point-label">同一位置 · {{pointMembers.length}} 条留言</text>
         <scroll-view class="point-members" scroll-x scroll-into-view="point-note-{{selectedId}}">
@@ -65,7 +72,7 @@
       disabled="{{saving || !!writeState}}" placeholder="在这个位置留一句话…" aria-label="照片留言" />
     <view wx:if="{{writeError}}" class="note-error">{{writeError}}</view>
     <view class="compose-controls">
-      <text class="character-count {{bodyLength > 500 ? 'note-error' : ''}}">{{bodyLength}} / 500</text>
+      <text class="character-count {{bodyLength > 500 ? 'note-error' : ''}}">{{bodyLength}} / 500 字</text>
       <button class="control link" bindtap="cancel" disabled="{{saving}}">{{writeState ? '放弃这条，另写' : '取消'}}</button>
       <button wx:if="{{writeState !== 'ended'}}" class="control note-save" bindtap="save" loading="{{saving}}" disabled="{{saving || !bodyLength || bodyLength > 500}}">{{writeState === 'unconfirmed' ? '重新确认' : '保存留言'}}</button>
     </view>
@@ -84,15 +91,19 @@
       <button wx:if="{{mine || query}}" class="control link reset-filters" bindtap="clearFilters">清除筛选</button>
     </view>
   </view>
-  <view wx:if="{{error}}" class="note-error">{{error}} <button class="control link" bindtap="retry">重试</button></view>
+  <view wx:if="{{error}}" class="note-error"><text wx:if="{{savedId}}">留言已保存。</text>{{error}} <button class="control link" bindtap="retry">重试</button></view>
   <view wx:elif="{{loading}}" class="list-state">正在加载留言…</view>
   <view wx:elif="{{!totalNotes}}" class="list-state">这张照片还没有留言。</view>
   <view wx:elif="{{!notes.length}}" class="empty-results">没有符合条件的留言</view>
   <view wx:for="{{notes}}" wx:key="id" class="note-row {{selectedId === item.id ? 'selected-row' : ''}}"
-    data-id="{{item.id}}" data-locate="true" bindtap="selectNote" aria-role="button">
+    data-id="{{item.id}}" data-locate="true" bindtap="selectNote" hover-class="note-pressed" aria-role="button">
     <text class="number">{{item.number}}</text>
-    <view class="note-copy"><text class="author">{{item.author}}</text><view class="body">{{item.body}}</view></view>
-    <button wx:if="{{item.user_id === userId || role === 'ADMIN'}}" class="control link note-remove"
-      data-id="{{item.id}}" catchtap="remove" disabled="{{saving}}">删除</button>
+    <view class="note-copy">
+      <view class="note-byline"><text class="author">{{item.author}}</text>
+        <button wx:if="{{item.user_id === userId || role === 'ADMIN'}}" class="control link note-remove"
+          data-id="{{item.id}}" catchtap="remove" disabled="{{saving}}">删除</button>
+      </view>
+      <view class="body">{{item.body}}</view>
+    </view>
   </view>
 </view>

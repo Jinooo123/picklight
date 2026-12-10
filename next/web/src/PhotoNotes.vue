@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { ArrowLeft, ArrowUpDown, ChevronLeft, ChevronRight, Eye, EyeOff, ImageOff, MapPin, Search, Trash2 } from "lucide-vue-next";
+import { ArrowLeft, ArrowUpDown, Check, ChevronLeft, ChevronRight, Eye, EyeOff, ImageOff, MapPin, Search, Trash2 } from "lucide-vue-next";
 import { groupPhotoNotes, selectPhotoNotes } from "../../miniprogram/photo-note-list.js";
 
 const props = defineProps({
@@ -22,6 +22,9 @@ const props = defineProps({
 });
 const emit = defineEmits(["close", "unavailable"]);
 const image = ref(null), target = ref(null), pickButton = ref(null), entry = ref(null), heading = ref(null);
+const reading = ref(null), stage = ref(null), cueElement = ref(null);
+const cueId = ref(null);
+let cueTimer;
 const ratio = ref(0), imageFailed = ref(false), imageAttempt = ref(0);
 const draft = defineModel("draft", { default: null });
 const viewState = defineModel("viewState", { type: Object, required: true });
@@ -41,13 +44,13 @@ const selectedGroup = computed(() => {
   const note = selectedNote.value;
   return note && markerGroups.value.find(group => group.x === note.x && group.y === note.y);
 });
-const picking = ref(null), status = ref(pendingPin && props.focusRequest?.saved ? "留言已保存。" : "");
+const savedMessage = "留言已保存。";
+const picking = ref(null), status = ref(pendingPin && props.focusRequest?.saved ? savedMessage : "");
 const draftLength = computed(() => Array.from((draft.value?.body || "").trim().normalize("NFKC")).length);
 const fixedDraft = computed(() => draft.value?.unconfirmed || draft.value?.conflict);
 const loading = ref(true), saving = ref(false), error = ref(""), readError = ref("");
 const frameStyle = computed(() => ({
   width: ratio.value ? `min(100%, ${60 * ratio.value}vh)` : undefined,
-  "--pin-digits": String(notes.value.length).length,
 }));
 let alive = true, readVersion = 0, timer, press, suppressClick = false;
 
@@ -58,14 +61,16 @@ onMounted(() => {
 onBeforeUnmount(() => {
   alive = false;
   cancelPress();
+  clearCue();
 });
 watch(() => props.version, load);
 watch(() => props.focusRequest, request => {
   if (!request?.noteId) return;
+  clearCue();
   picking.value = null;
   viewState.value.selectedId = pendingPin = request.noteId;
   if (request.saved) error.value = "";
-  status.value = request.saved ? "留言已保存。" : "";
+  status.value = request.saved ? savedMessage : "";
   load();
 });
 watch([() => viewState.value.query, () => viewState.value.mine], () => {
@@ -74,14 +79,25 @@ watch([() => viewState.value.query, () => viewState.value.mine], () => {
 });
 watch(() => props.session, () => {
   cancelPress();
+  clearCue();
   picking.value = null;
   draft.value = null;
   viewState.value.selectedId = pendingPin = null;
   status.value = "";
   error.value = "";
-  viewState.value.markersVisible = true;
+  viewState.value.markersVisible = false;
 });
 
+function clearCue() {
+  clearTimeout(cueTimer);
+  cueId.value = null;
+}
+function indicateLocation(id) {
+  clearCue();
+  if (viewState.value.markersVisible) return;
+  cueId.value = id;
+  cueTimer = setTimeout(clearCue, 1500);
+}
 function clearFilters() {
   viewState.value.query = "";
   viewState.value.mine = false;
@@ -123,6 +139,7 @@ function place(event) {
 async function compose(point, newDraftOnly = false) {
   if (!point || saving.value || fixedDraft.value || !(await props.needLogin()) || !alive) return;
   if (newDraftOnly && draft.value) return;
+  clearCue();
   if (!draft.value || point.x !== draft.value.x || point.y !== draft.value.y)
     draft.value = { ...point, body: draft.value?.body || "", requestId: null };
   picking.value = null;
@@ -135,6 +152,7 @@ async function compose(point, newDraftOnly = false) {
 }
 async function startPicking() {
   if (saving.value || fixedDraft.value || !ratio.value || imageFailed.value || !(await props.needLogin()) || !alive) return;
+  clearCue();
   picking.value = draft.value ? { x: draft.value.x, y: draft.value.y } : { x: .5, y: .5 };
   pendingPin = null;
   status.value = "";
@@ -214,23 +232,41 @@ async function focusPendingPin() {
     if (viewState.value.mine && note.user_id !== props.user?.id) viewState.value.mine = false;
     if (!visibleNotes.value.some(item => item.id === note.id)) viewState.value.query = "";
   }
+  if (!ratio.value || imageFailed.value) return;
   if (pendingPin === props.focusRequest?.noteId) viewState.value.handledFocus = props.focusRequest;
-  viewState.value.markersVisible = true;
+  pendingPin = null;
+  indicateLocation(note.id);
   await nextTick();
-  const pin = pendingPin && document.getElementById("photo-note-pin-" + pendingPin);
-  if (pin) { pin.focus(); pendingPin = null; }
+  if (!alive || selectedNote.value?.id !== note.id) return;
+  if (viewState.value.markersVisible) {
+    document.getElementById("photo-note-pin-" + note.id)?.focus();
+  } else if (cueElement.value) {
+    stage.value.focus({ preventScroll: true });
+    cueElement.value.scrollIntoView({ block: "nearest" });
+  }
 }
 function markerNote(group) {
   return group === selectedGroup.value ? selectedNote.value : group.notes[0];
 }
-function openMarker(group) {
+function openMarker(group, event) {
+  if (event.detail > 0) {
+    // 热区重叠时按屏幕上的距离选点；键盘激活始终使用当前聚焦的按钮。
+    const box = image.value.getBoundingClientRect();
+    const distance = point => Math.hypot(event.clientX - box.left - point.x * box.width,
+      event.clientY - box.top - point.y * box.height);
+    let nearest = distance(group);
+    for (const candidate of markerGroups.value) {
+      const gap = distance(candidate);
+      if (gap < nearest) { group = candidate; nearest = gap; }
+    }
+  }
   const note = markerNote(group);
   if (group.notes.length === 1) return locate(note.id, true);
   return readGroupMember(note);
 }
 async function readGroupMember(note) {
   viewState.value.selectedId = note.id;
-  viewState.value.markersVisible = true;
+  indicateLocation(note.id);
   pendingPin = null;
   status.value = "";
   await nextTick();
@@ -253,17 +289,18 @@ function moveAmongMembers(event) {
   readGroupMember(members[next]);
 }
 async function locate(id, fromPin = false) {
-  viewState.value.markersVisible = true;
   picking.value = null;
   status.value = "";
   viewState.value.selectedId = id;
   pendingPin = fromPin ? null : id;
   if (!fromPin) return focusPendingPin();
   await nextTick();
-  document.getElementById("photo-note-row-" + id)?.focus();
+  reading.value?.focus({ preventScroll: true });
+  reading.value?.scrollIntoView({ block: "nearest" });
 }
 function toggleMarkers() {
   pendingPin = null;
+  clearCue();
   viewState.value.markersVisible = !viewState.value.markersVisible;
 }
 function stepNote(step) {
@@ -272,7 +309,7 @@ function stepNote(step) {
   const index = selectedIndex.value;
   const next = index < 0 ? (step > 0 ? 0 : count - 1) : (index + step + count) % count;
   viewState.value.selectedId = visibleNotes.value[next].id;
-  viewState.value.markersVisible = true;
+  indicateLocation(viewState.value.selectedId);
   pendingPin = null;
   status.value = "";
 }
@@ -337,7 +374,8 @@ async function remove(note) {
       <button class="subtle" type="button" :disabled="checkingOrigin" @click="emit('close')"><ArrowLeft :size="15" /> {{ checkingOrigin ? "正在定位评论…" : returnToComment ? "返回评论" : "返回照片" }}</button>
     </header>
     <div class="photo-viewer">
-      <div class="note-stage">
+      <div ref="stage" class="note-stage" tabindex="-1" role="group"
+        :aria-label="selectedNote ? '照片中第 ' + selectedNote.number + ' 号留言的位置' : title">
         <div v-show="!imageFailed" class="note-frame" :style="frameStyle">
           <button ref="target" type="button" class="note-target" aria-label="选择照片上的留言位置"
             aria-describedby="photo-note-instructions" :disabled="!ratio || imageFailed" @keydown="moveCursor"
@@ -353,12 +391,13 @@ async function remove(note) {
                 type="button" class="note-pin" :class="{ chosen: selectedGroup === group, 'pin-inactive': picking }"
                 :tabindex="picking ? -1 : 0" :style="position(group)"
                 :aria-label="group.notes.length > 1 ? '查看同一位置的 ' + group.notes.length + ' 条留言' : '阅读' + group.notes[0].author + '的留言：' + group.notes[0].body"
-                :aria-pressed="selectedGroup === group" @click="openMarker(group)">
-                {{ group.notes.length > 1 ? '×' + group.notes.length : group.notes[0].number }}
+                :aria-pressed="selectedGroup === group" @click="openMarker(group, $event)">
+                <span class="pin-ring" aria-hidden="true"></span>
               </button>
             </template>
-            <span v-if="picking" class="note-cursor" :style="position(picking)" aria-hidden="true">+</span>
-            <span v-else-if="draft" class="note-pin pending" :style="position(draft)" aria-hidden="true"><MapPin :size="15" /></span>
+            <span v-else-if="selectedNote && selectedNote.id === cueId && !picking" ref="cueElement"
+              class="pin-ring location-cue" :style="position(selectedNote)" aria-hidden="true"></span>
+            <span v-if="picking || draft" class="pin-ring draft-ring" :style="position(picking || draft)" aria-hidden="true"></span>
           </template>
         </div>
         <div v-if="imageFailed" class="image-recovery" role="alert">
@@ -373,8 +412,7 @@ async function remove(note) {
           <MapPin :size="16" />{{ picking ? "取消选点" : draft ? "重新选点" : "选点留言" }}
         </button>
         <div v-if="visibleNotes.length && !imageFailed" class="marker-bar">
-          <button class="marker-toggle" type="button" :aria-pressed="viewState.markersVisible" aria-label="显示照片标记"
-            :title="viewState.markersVisible ? '隐藏标记' : '显示标记'" @click="toggleMarkers">
+          <button class="marker-toggle" type="button" :aria-pressed="viewState.markersVisible" @click="toggleMarkers">
             <component :is="viewState.markersVisible ? Eye : EyeOff" :size="17" /><span>{{ viewState.markersVisible ? '隐藏标记' : '显示标记' }}</span>
           </button>
           <div v-if="!picking && !draft" class="note-pager">
@@ -385,10 +423,13 @@ async function remove(note) {
         </div>
       </div>
     </div>
-    <p v-if="!imageFailed" id="photo-note-instructions" class="hint">{{ picking ? "点击照片选定位置，或用方向键移动，按回车确认、Esc 取消。" : "点击或长按照片留言，点击标记阅读。" }}</p>
-    <div v-if="selectedNote && !picking" class="selected-note">
-      <span class="note-number">{{ selectedNote.number }}</span>
-      <div class="selected-copy" aria-live="polite" aria-atomic="true"><strong>{{ selectedNote.author }}</strong><p>{{ selectedNote.body }}</p></div>
+    <p v-if="status" class="hint" :class="{ 'note-saved': status === savedMessage }" role="status"><Check v-if="status === savedMessage" :size="16" aria-hidden="true" />{{ status }}</p>
+    <p v-if="!imageFailed" id="photo-note-instructions" class="hint">{{ picking ? "点击照片选定位置，或用方向键移动，按回车确认、Esc 取消。" : viewState.markersVisible ? "点击圆环阅读留言，点击或长按照片可留言。" : "点击或长按照片留言。点下方的留言可查看位置。" }}</p>
+    <div v-if="selectedNote && !picking" ref="reading" class="selected-note" role="group" tabindex="-1" :aria-label="'第 ' + selectedNote.number + ' 号照片留言'">
+      <div class="selected-copy" aria-live="polite" aria-atomic="true">
+        <div class="note-byline"><span class="note-number">{{ selectedNote.number }}</span><strong>{{ selectedNote.author }}</strong></div>
+        <p :key="selectedNote.id">{{ selectedNote.body }}</p>
+      </div>
       <button v-if="!draft" class="same-point" type="button" :disabled="saving || !ratio || imageFailed"
         @click="compose({ x: selectedNote.x, y: selectedNote.y }, true)"><MapPin :size="15" />在此留言</button>
       <div v-if="selectedGroup?.notes.length > 1" class="same-point-notes">
@@ -412,7 +453,6 @@ async function remove(note) {
       <button class="secondary" type="button" :disabled="saving" @click="discardDraft">{{ fixedDraft ? "放弃这次留言" : "取消" }}</button>
       <button v-if="!draft.conflict" class="primary" :disabled="saving || !draftLength || draftLength > 500">{{ saving ? "保存中…" : draft.unconfirmed ? "重新确认" : "保存留言" }}</button></div>
     </form>
-    <p v-if="status" class="hint" role="status">{{ status }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="readError" class="error" role="alert">留言加载失败。{{ readError }} <button class="subtle" type="button" @click="load">重试</button></p>
     <p v-if="loading" class="hint" role="status">正在加载留言…</p>
@@ -431,8 +471,8 @@ async function remove(note) {
     </div>
     <ul v-if="visibleNotes.length" aria-label="本张照片的留言">
       <li v-for="note in visibleNotes" :key="note.id" :class="{ chosen: note.id === viewState.selectedId }">
-        <button :id="'photo-note-row-' + note.id" class="note-row" @click="locate(note.id)">
-          <span class="note-number">{{ note.number }}</span><span><strong>{{ note.author }}</strong>{{ note.body }}</span>
+        <button :id="'photo-note-row-' + note.id" class="note-row" :aria-current="note.id === viewState.selectedId ? 'true' : undefined" @click="locate(note.id)">
+          <span class="note-number">{{ note.number }}</span><span class="row-copy"><strong>{{ note.author }}</strong><span>{{ note.body }}</span></span>
         </button>
         <button v-if="user && (user.id === note.user_id || user.role === 'ADMIN')" class="danger"
           aria-label="删除照片留言" :aria-describedby="'photo-note-row-' + note.id" :disabled="saving" @click="remove(note)"><Trash2 :size="16" /></button>
@@ -461,7 +501,7 @@ async function remove(note) {
   font: 650 clamp(22px, 4.6cqi, 30px)/1.4 "Songti SC", "Noto Serif CJK SC", SimSun, serif;
   letter-spacing: .04em;
 }
-.photo-notes h2 small { font: 500 12px/1.3 ui-monospace, monospace; letter-spacing: 0; color: var(--muted); }
+.photo-notes h2 small { font: 500 12px/1.3 ui-monospace, monospace; letter-spacing: 0; white-space: nowrap; color: var(--muted); }
 .photo-notes header .subtle {
   display: inline-flex; align-items: center; gap: 5px; min-height: 36px;
   padding: 0 11px; color: var(--ink); border: 1px solid var(--line); border-radius: 20px;
@@ -474,9 +514,8 @@ async function remove(note) {
 }
 .note-frame {
   position: relative; min-width: 0; max-width: 100%;
-  font: 650 13px/0 ui-monospace, monospace;
-  /* 给四角标记的半个编号、边框和焦点环留白，坐标仍相对于原图。 */
-  margin: 20px max(20px, calc((var(--pin-digits) + 1) * .5ch + 11px));
+  /* 留出边缘标记的点击空间；定位始终以实际照片为基准。 */
+  margin: 22px;
 }
 .image-recovery {
   display: grid; justify-items: center; gap: 9px;
@@ -489,18 +528,24 @@ async function remove(note) {
 }
 .photo-notes .note-target:focus-visible { outline: 3px solid #ffcfad; outline-offset: -3px; }
 .note-target img { display: block; width: 100%; height: auto; }
-.note-pin, .note-cursor {
-  position: absolute; display: grid; place-items: center; transform: translate(-50%, -50%);
-  min-width: 28px; height: 28px; padding: 0 4px; border: 2px solid #fff9ee; border-radius: 30px;
-  background: var(--ink); color: white; box-shadow: 0 1px 5px #100e0bb3; font: 650 13px/1 ui-monospace, monospace;
+.note-pin, .location-cue, .draft-ring { position: absolute; transform: translate(-50%, -50%); }
+.note-pin {
+  display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
+  border: 0; background: transparent; border-radius: 50%;
 }
-.note-pin.chosen, .note-pin:focus-visible {
-  z-index: 1; background: var(--accent); outline: 2px solid var(--ink);
-  outline-offset: 0; box-shadow: 0 0 0 5px #fbe6c9b5;
+.pin-ring {
+  box-sizing: border-box; width: 13px; height: 13px; border: 2px solid #fff9ee;
+  border-radius: 50%; box-shadow: 0 0 0 1px #26342ee6; pointer-events: none;
 }
-.note-pin.pin-inactive, .note-pin.pending, .note-cursor { pointer-events: none; }
-.note-pin.pending { background: var(--accent); border-style: dashed; }
-.note-cursor { z-index: 2; background: #152421d9; font: 24px/1 system-ui; }
+.note-pin.chosen, .note-pin:focus-visible { z-index: 1; }
+.note-pin.chosen .pin-ring, .location-cue, .draft-ring {
+  width: 19px; height: 19px; border-color: #ffd6a8;
+}
+.photo-notes .note-pin:focus-visible { outline: none; }
+.note-pin:focus-visible .pin-ring { outline: 2px dashed white; outline-offset: 4px; }
+.location-cue, .draft-ring { z-index: 2; }
+.draft-ring { border-style: dashed; }
+.note-pin.pin-inactive { pointer-events: none; }
 .note-tools { flex-wrap: wrap; gap: 5px 8px; padding: 8px 10px; border-top: 1px solid #ffffff26; }
 .note-tools .secondary, .marker-toggle, .note-pager button, .same-point {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; white-space: nowrap;
@@ -510,7 +555,7 @@ async function remove(note) {
   background: #f7eee1; color: var(--ink); font-size: .9rem; font-weight: 650;
 }
 .note-tools .secondary svg { color: var(--accent); }
-.marker-bar { flex: 1; gap: 4px; }
+.marker-bar { flex: 1 1 auto; flex-wrap: wrap; gap: 4px; }
 .marker-toggle, .note-pager button { background: transparent; border: 0; border-radius: 6px; color: #eeeae0; }
 .marker-toggle { padding: 0 8px; font-size: .85rem; }
 .note-pager { margin-left: auto; color: #e0e6de; }
@@ -519,18 +564,24 @@ async function remove(note) {
 .note-tools button:focus-visible { outline-color: #ffcfad; }
 .hint, .error { margin: 10px 0; font-size: .86rem; line-height: 1.55; }
 .hint { color: var(--muted); }
+.note-saved {
+  display: flex; align-items: center; gap: 7px; width: fit-content; padding: 4px 10px;
+  border: 1px solid #c4d8c8; border-radius: 20px; color: #335d45; background: #edf5ec;
+}
 .error { color: #a4342b; }
 .selected-note, .note-compose {
   margin: 15px 0; padding: 16px; border: 1px solid #e0cdb8; border-radius: 12px; background: var(--paper);
 }
 .selected-note {
-  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 5px 12px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; scroll-margin-block: 12px;
   border-left: 3px solid var(--accent); background: #fbf2e8;
 }
+.selected-note:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.note-byline { display: flex; align-items: center; gap: 9px; }
 .note-number {
   display: inline-grid; place-items: center; flex-shrink: 0; min-width: 26px; height: 26px; padding: 0 4px;
   border: 1px solid #d3d7cc; border-radius: 30px; background: #f6f6ef; color: var(--ink);
-  font: 650 12px/1 ui-monospace, monospace;
+  font: 650 12px/1 ui-monospace, monospace; white-space: nowrap;
 }
 .chosen .note-number, .selected-note .note-number { background: var(--accent); color: white; border-color: var(--accent); }
 .selected-copy { overflow-wrap: anywhere; }
@@ -539,8 +590,8 @@ async function remove(note) {
   margin: 5px 0 0; font: 500 1.07rem/1.65 "Songti SC", "Noto Serif CJK SC", SimSun, serif;
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.same-point { min-height: 34px; padding: 0 9px; border: 1px solid #d6b49b; border-radius: 7px; background: transparent; color: #864127; font-size: .82rem; }
-.same-point-notes { grid-column: 1 / -1; min-width: 0; margin-top: 6px; padding-top: 9px; border-top: 1px solid #e4d4c2; }
+.same-point { justify-self: start; min-height: 34px; padding: 0 9px; border: 1px solid #d6b49b; border-radius: 7px; background: transparent; color: #864127; font-size: .82rem; }
+.same-point-notes { min-width: 0; padding-top: 9px; border-top: 1px solid #e4d4c2; }
 .same-point-notes > span { color: var(--muted); font-size: .82rem; }
 .same-point-members { display: flex; gap: 6px; padding: 5px 4px; overflow-x: auto; }
 .same-point-members button {
@@ -554,7 +605,7 @@ async function remove(note) {
   border-radius: 8px; background: #fffdfa; font-family: inherit; font-size: 1rem; font-weight: 400; line-height: 1.55;
 }
 .compose-actions { flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 10px; }
-.compose-actions small { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.compose-actions small { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .compose-actions small.error { color: #a4342b; }
 .compose-actions button { min-height: 38px; padding: 0 12px; border-radius: 7px; }
 .compose-actions .primary { border-color: var(--accent); color: #fff; background: var(--accent); }
@@ -578,9 +629,18 @@ async function remove(note) {
 .photo-notes li { gap: 8px; padding: 3px 6px; border-top: 1px solid var(--line); }
 .photo-notes li.chosen { border-radius: 6px; background: #f7eee3; }
 .note-row { flex: 1; min-width: 0; display: flex; align-items: flex-start; justify-content: flex-start; gap: 12px; padding: 9px 5px; border-radius: 6px; background: transparent; color: var(--ink); text-align: left; }
-.note-row span:last-child { line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.row-copy { min-width: 0; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .note-row strong { display: block; margin-bottom: 2px; }
-.photo-notes li .danger { flex: none; min-width: 40px; min-height: 40px; border-radius: 7px; color: var(--accent); }
+.photo-notes li .danger { flex: none; align-self: flex-start; min-width: 40px; min-height: 40px; border-radius: 7px; color: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .location-cue { animation: locate-ring 180ms ease-out; }
+  @keyframes locate-ring { from { opacity: .5; transform: translate(-50%, -50%) scale(1.3); } }
+  .selected-copy p, .note-compose, .note-saved { animation: note-appear 190ms ease-out; }
+  @keyframes note-appear {
+    from { opacity: .45; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
 @media (hover: hover) {
   .marker-bar button:enabled:hover { background: #ffffff17; }
   .note-row:hover { background: #1c302e08; }
@@ -588,12 +648,10 @@ async function remove(note) {
 }
 @container (max-width: 430px) {
   .note-search { flex-basis: 100%; }
-  .marker-toggle span { display: none; }
-  .marker-toggle { min-width: 38px; }
+  .marker-toggle { padding: 0 5px; }
   .note-tools { padding: 6px 8px; gap: 4px; }
   .note-tools .secondary { padding: 0 10px; }
   .note-pager button { min-width: 32px; }
-  .selected-note { grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; padding: 12px; }
-  .same-point { grid-column: 2; justify-self: start; }
+  .selected-note { padding: 12px; }
 }
 </style>

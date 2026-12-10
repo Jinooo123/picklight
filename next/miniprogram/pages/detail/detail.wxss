@@ -56,10 +56,16 @@ page { background: #faf7f1; color: #1c302e; }
 .comment-compose { flex-wrap: wrap; gap: 10rpx; margin: 16rpx 0 24rpx; }
 .comment-compose input { flex: 1 1 240rpx; width: auto; border-color: #d4d8cf; background: #fffdf8; border-radius: 12rpx; }
 .send-comment { margin: 0; padding: 0 20rpx; background: #1c302e; white-space: nowrap; }
-.comment { padding: 20rpx 0; border-top: 1rpx solid #dcd8ce; }
+.comment { padding: 20rpx 14rpx; border-top: 1rpx solid #dcd8ce; }
+.returned-comment { background-color: #f8efe5; box-shadow: inset 6rpx 0 #a54e32; }
+@media (prefers-reduced-motion: no-preference) {
+  .returned-comment { animation: comment-return 360ms ease-out; }
+}
+@keyframes comment-return { from { background-color: #efd5bd; } to { background-color: #f8efe5; } }
 .comment-head { gap: 14rpx; flex-wrap: wrap; }
+.comment-head .author { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .comment .body { margin-top: 6rpx; }
-.comment .author-badge { padding: 2rpx 10rpx; color: #87412a; background: #f2e6d9; border-radius: 6rpx; font-size: 21rpx; }
+.comment .author-badge { padding: 2rpx 10rpx; color: #87412a; background: #f2e6d9; border-radius: 6rpx; font-size: 21rpx; white-space: nowrap; }
 .delete-comment { margin: 0 0 0 auto; padding: 0 10rpx; color: #91452e; background: transparent; font-size: 24rpx; line-height: 58rpx; }
 .comment-location { width: fit-content; margin: 0; padding: 0; background: transparent; color: #91452e; line-height: 64rpx; font-size: 24rpx; }
 .sealed-card { border-color: #d7dcd2; background: #edf0e9; padding: 34rpx; }

@@ -40,6 +40,7 @@ Page({
     photoId: 0,
     focusNoteId: 0,
     sourceNoteId: 0,
+    returnedCommentId: 0,
     retrySource: false,
     galleryIndex: 0,
     photoNumbers: {},
@@ -78,6 +79,7 @@ Page({
       changes.photoId = 0;
       changes.focusNoteId = 0;
       changes.sourceNoteId = 0;
+      changes.returnedCommentId = 0;
       changes.retrySource = false;
       this.returnOrigin = 0;
       this.commentRequestId = null;
@@ -130,7 +132,7 @@ Page({
     if (!this.data.post || !number) return;
     this.galleryMediaId = photoId;
     this.returnOrigin = 0;
-    this.setData({ photoId, focusNoteId, sourceNoteId, retrySource: false, galleryIndex: number - 1 });
+    this.setData({ photoId, focusNoteId, sourceNoteId, returnedCommentId: 0, retrySource: false, galleryIndex: number - 1 });
     wx.pageScrollTo({ scrollTop: 0, duration: 0 });
   },
   closePhoto() {
@@ -144,6 +146,7 @@ Page({
   },
   scrollToComment(id) {
     if (this.unloaded || this.refreshOnShow || this.data.photoId || !this.data.post || this.data.post.sealed) return;
+    if (id && this.data.returnedCommentId !== id) this.setData({ returnedCommentId: id });
     wx.pageScrollTo(id ? { selector: "#comment-" + id, duration: 0 } : { scrollTop: 0, duration: 0 });
   },
   sourceMissing(e) {
@@ -154,7 +157,7 @@ Page({
   },
   clearMissingSource(id) {
     this.returnOrigin = 0;
-    this.setData({ sourceNoteId: 0, focusNoteId: 0, retrySource: false, comments: this.data.comments.filter(note => note.id !== id) });
+    this.setData({ sourceNoteId: 0, focusNoteId: 0, returnedCommentId: 0, retrySource: false, comments: this.data.comments.filter(note => note.id !== id) });
     a.report(new Error("来源留言已删除或不可见"));
   },
   photoUnavailable() {

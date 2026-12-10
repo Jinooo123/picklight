@@ -146,6 +146,7 @@ const activeMedia = computed(() => selected.value?.media[mediaIndex.value]);
 const photoNumbers = computed(() => Object.fromEntries((selected.value?.media || []).map((m, i) => [m.id, i + 1])));
 const photoViewer = ref(null);
 const checkingCommentOrigin = shallowRef(null);
+const returnedCommentId = ref(null);
 const photoEntry = ref(null);
 const photoDraft = ref(null);
 const photoViewState = ref(null);
@@ -159,14 +160,16 @@ watch(hasUnsavedPhotoNote, (unsaved, _, onCleanup) => {
   window.addEventListener("beforeunload", warnOnPendingPhoto);
   onCleanup(() => window.removeEventListener("beforeunload", warnOnPendingPhoto));
 });
-watch([() => photoViewer.value?.mediaId, token], () => {
+watch([() => photoViewer.value?.mediaId, token, () => selected.value?.id], ([media, session, post], [previousMedia, previousSession, previousPost]) => {
+  const sameAlbum = media && previousMedia && session === previousSession && post === previousPost;
+  const markersVisible = Boolean(sameAlbum && photoViewState.value?.markersVisible);
   photoDraft.value = null;
-  photoViewState.value = { query: "", mine: false, oldest: false, selectedId: null, markersVisible: true, handledFocus: null };
+  photoViewState.value = { query: "", mine: false, oldest: false, selectedId: null, markersVisible, handledFocus: null };
 }, { flush: "sync", immediate: true });
 const photoNotesVersion = ref(0);
 const workspaceCheck = shallowRef(null);
 watch([modal, editor], () => { workspaceCheck.value = null; }, { flush: "sync" });
-watch(modal, () => { photoViewer.value = null; });
+watch(modal, () => { photoViewer.value = null; returnedCommentId.value = null; });
 function canLeavePhoto() {
   if (!hasUnsavedPhotoNote.value) return true;
   return confirm(photoDraft.value.unconfirmed
@@ -175,7 +178,10 @@ function canLeavePhoto() {
 }
 function openPhotoNotes(mediaId, noteId = null) {
   const index = selected.value.media.findIndex(m => m.type === "image" && m.id === mediaId);
-  if (index < 0 || (mediaIndex.value !== index && !canLeavePhoto())) return;
+  if (index < 0 || !canLeavePhoto()) return;
+  // 从同一张照片的另一条评论进入时，草稿坐标也需要随这次导航清空。
+  photoDraft.value = null;
+  returnedCommentId.value = null;
   mediaIndex.value = index;
   photoViewer.value = { mediaId, noteId, originCommentId: noteId, originPage: noteId ? loadedCommentPage : 1 };
 }
@@ -204,6 +210,7 @@ async function closePhotoNotes() {
   await nextTick();
   if (modal.value !== "detail" || photoViewer.value) return;
   const commentLink = origin && document.getElementById("locate-photo-comment-" + origin);
+  returnedCommentId.value = commentLink ? origin : null;
   (commentLink || photoEntry.value)?.focus();
   if (origin && !commentLink) notice("来源留言已移除");
   if (!document.hidden && !workspaceCheck.value && activeDetailRead !== detailRevision)
@@ -1902,7 +1909,7 @@ onMounted(async () => {
               </h2>
             </div>
             <div class="comment-list">
-              <div class="comment-row" v-for="c in comments" :key="c.id">
+              <div class="comment-row" v-for="c in comments" :key="c.id" :class="{ 'returned-comment': returnedCommentId === c.id }">
                 <span class="small-avatar">{{ avatarInitial(c.author) }}</span>
                 <div class="comment-copy">
                   <div>
