@@ -219,7 +219,7 @@ module.exports = function editor(topicForm = false) {
           unlockAt = opening.toISOString();
         }
         const body = {
-          title: this.data.title,
+          title: topicForm && !this.data.title.trim() ? this.data.topicTitle : this.data.title,
           body: this.data.body,
           tags: this.data.tags.split(/[,，\s]+/).filter(Boolean),
           topicId: this.data.topicId,

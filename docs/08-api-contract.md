@@ -561,3 +561,7 @@
 | 服务端 |  |  | 待确认 |
 | 微信小程序 |  |  | 待确认 |
 | 管理 Web |  |  | 待确认 |
+
+## 15. 共同回忆（T-123，next 实现）
+
+小程序沿用动态与媒体接口投稿。创建话题使用 `POST /api/topics`，必填字段为 `title` 与 `description`。作品页读取 `GET /api/topics/:id/posts`，沿用响应中的 `nextCursor` 作为下一次请求的 `before`。作者删除或管理员下架后，公开作品与话题计数同步更新。字段、权限及重试规则见 [片刻 API](../next/docs/api.md)，双账号演示见 [共同回忆验收](../next/docs/共同回忆验收.md)。

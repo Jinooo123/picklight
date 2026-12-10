@@ -108,7 +108,7 @@ const mediaIndex = ref(0),
   fileInput = ref(null),
   sort = ref("latest");
 const pageSize = 10;
-const sharedTopic = computed(() => topics.value.find(topic => topic.title === "共同回忆"));
+const sharedTopic = computed(() => topics.value.find(topic => topic.title === "共同回忆" && topic.creator_id == null));
 const pageTopic = computed(() => topics.value.find(topic => topic.id === topicPageId.value));
 let feedRevision = 0;
 let editorOpenRevision = 0;

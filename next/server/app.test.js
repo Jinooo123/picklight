@@ -375,11 +375,8 @@ test("原生小程序页面与适配器连接真实 API（不代替微信渲染�
   const config = JSON.parse(
     readFileSync(new URL("../miniprogram/app.json", import.meta.url), "utf8"),
   );
-  for (const route of [
-    "pages/home/home", "pages/editor/editor", "pages/me/me",
-    "pages/auth/auth", "pages/detail/detail", "pages/topic/topic",
-    "pages/topic-editor/topic-editor",
-  ]) {
+  for (const name of ["home", "editor", "me", "auth", "detail", "topics", "topic", "topic-form", "topic-editor"]) {
+    const route = `pages/${name}/${name}`;
     assert.ok(config.pages.includes(route), "小程序缺少页面 " + route);
   }
   for (const route of config.pages) {
@@ -456,4 +453,179 @@ test("顶部关键词搜索覆盖标签，用户和权限边界保持不变", as
     1,
   );
   assert.equal((await req("/posts?q=not-found")).data.total, 0);
+});
+
+test("共同回忆：双账号发起、投稿、编辑、删除与下架", async t => {
+  const { req, signup, db } = await fixture(t);
+  const a = await signup("runner"), b = await signup("camera"), admin = await signup("manager");
+  db.prepare("UPDATE users SET role='ADMIN' WHERE id=?").run(admin.user.id);
+  const form = { title: "校园运动会", description: "一起记录接力赛" };
+  assert.equal((await req("/topics", "POST", form)).status, 401);
+  for (const key of ["title", "description"]) {
+    assert.equal((await req("/topics", "POST", { ...form, [key]: "  " }, a.token)).status, 400);
+  }
+  const topic = (await req("/topics", "POST", form, a.token)).data;
+  assert.equal(topic.creator_id, a.user.id);
+  assert.equal(topic.creatorName, "runner");
+  assert.equal((await req("/topics")).data.find(row => row.id === topic.id).postCount, 0);
+  const url = "/topics/" + topic.id;
+  const works = async token => (await req(url + "/posts", "GET", null, token)).data;
+  assert.deepEqual((await works()).items, []);
+  const other = (await req("/topics", "POST", { ...form, title: "班级聚餐" }, b.token)).data;
+  const message = { ...post, topicId: topic.id, requestId: "race-start" };
+  const [first, replay] = await Promise.all([
+    req("/posts", "POST", message, a.token), req("/posts", "POST", message, a.token),
+  ]);
+  assert.equal(first.data.id, replay.data.id);
+  const aUrl = "/posts/" + first.data.id;
+  assert.equal((await req(aUrl, "PUT", { ...post, body: "冲线啦" }, a.token)).data.topic_id, topic.id);
+  assert.equal((await req(aUrl, "PUT", post, b.token)).status, 403);
+  assert.equal((await req(aUrl, "DELETE", null, b.token)).status, 403);
+  const photo = new FormData();
+  photo.append("file", new Blob([Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/6foAAAAASUVORK5CYII=", "base64")], { type: "image/png" }), "race.png");
+  const uploaded = (await req("/media", "POST", photo, b.token)).data;
+  const imagePost = { ...message, requestId: "finish", body: "", mediaIds: [uploaded.id] };
+  const image = (await req("/posts", "POST", imagePost, b.token)).data;
+  assert.equal(image.body, "");
+  await req("/posts/" + image.id, "PUT", { ...imagePost, body: "终点合照" }, b.token);
+  for (const token of [a.token, b.token]) {
+    const page = await works(token);
+    assert.equal(page.topic.postCount, 2);
+    assert.deepEqual(page.items.map(p => [p.author, p.body, p.media.length]), [["camera", "终点合照", 1], ["runner", "冲线啦", 0]]);
+    assert.equal(page.items[0].media[0].url, uploaded.url);
+    assert.ok(page.items.every(p => Number.isFinite(Date.parse(p.created_at))));
+  }
+  assert.deepEqual((await req("/topics/" + other.id + "/posts")).data.items, []);
+  assert.equal((await req("/posts/" + image.id, "DELETE", null, b.token)).status, 200);
+  const remaining = await works();
+  assert.deepEqual(remaining.items.map(p => p.id), [first.data.id]);
+  assert.equal(remaining.topic.postCount, 1);
+  await req("/admin" + aUrl, "PATCH", { status: "HIDDEN" }, admin.token);
+  assert.deepEqual((await works()).items, []);
+  assert.equal((await req(url)).data.postCount, 0);
+  assert.equal((await req("/topics")).data.find(row => row.id === topic.id).postCount, 0);
+});
+
+test("话题游标在同一毫秒、插入新作及删除上一页尾项时仍能继续", async t => {
+  const { req, signup, db } = await fixture(t);
+  const a = await signup("author");
+  const topic = (await req("/topics", "POST", { title: "相册", description: "同学们的合照" }, a.token)).data;
+  const ids = [];
+  for (let i = 0; i < 4; i++) ids.push((await req("/posts", "POST", { ...post, topicId: topic.id }, a.token)).data.id);
+  db.prepare("UPDATE posts SET created_at=? WHERE topic_id=?").run("2026-12-01T00:00:00.000Z", topic.id);
+  const path = "/topics/" + topic.id + "/posts?pageSize=2";
+  const first = (await req(path)).data;
+  assert.deepEqual(first.items.map(p => p.id), [ids[3], ids[2]]);
+  await req("/posts", "POST", { ...post, topicId: topic.id }, a.token);
+  await req("/posts/" + ids[2], "DELETE", null, a.token);
+  const next = (await req(path + "&before=" + first.nextCursor)).data;
+  assert.deepEqual(next.items.map(p => p.id), [ids[1], ids[0]]);
+  assert.equal(next.nextCursor, null);
+  assert.equal((await req(path + "&before=invalid")).status, 400);
+  assert.equal((await req("/topics/99999/posts")).status, 404);
+});
+
+test("小程序话题页：双击发布、返回刷新、断线重试", async t => {
+  const { req, signup } = await fixture(t);
+  const author = await signup("captain");
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  let navigation, back = 0, writes = 0, loseReply = false, failRead = false;
+  const wx = {
+    getStorageSync: key => key === "moment-user" ? author.user : author.token,
+    navigateTo: options => { navigation = options.url; },
+    navigateBack: () => { back++; },
+    setNavigationBarTitle() {},
+    getRandomValues: ({ length }) => ({ randomValues: crypto.getRandomValues(new Uint8Array(length)).buffer }),
+    showToast() {},
+  };
+  const api = {
+    login: () => true,
+    post: p => p,
+    async request(path, method = "GET", body) {
+      if (method === "GET" && failRead) throw Error("连接失败");
+      if (path === "/posts" && method === "POST") writes++;
+      const result = await req(path, method, body, author.token);
+      if (result.status !== 200) throw Error(result.message);
+      if (loseReply && path === "/posts") {
+        loseReply = false;
+        throw Error("请求超时");
+      }
+      return result.data;
+    },
+  };
+  const currentPages = [];
+  const app = { globalData: {} };
+  const runtime = { wx, getCurrentPages: () => currentPages, getApp: () => app };
+  const editor = { exports: {} };
+  const editorSource = readFileSync(new URL("../miniprogram/pages/editor/form.js", import.meta.url), "utf8");
+  vm.runInNewContext(editorSource, { ...runtime, module: editor, require: () => api });
+  function openPage(name, options = {}) {
+    let page;
+    const source = readFileSync(new URL(`../miniprogram/pages/${name}/${name}.js`, import.meta.url), "utf8");
+    vm.runInNewContext(source, {
+      ...runtime, Page: p => { page = p; },
+      require: name => name === "../editor/form" ? editor.exports : api,
+    });
+    page.route = `pages/${name}/${name}`;
+    page.setData = values => Object.assign(page.data, values);
+    currentPages.push(page);
+    page.onLoad?.(options);
+    return page;
+  }
+  const initialTopicCount = (await req("/topics")).data.length;
+  const form = openPage("topic-form");
+  form.setData({ title: "校园运动会" });
+  await form.submit();
+  assert.match(form.data.error, /简介/);
+  form.setData({ description: "终点见" });
+  await Promise.all([form.submit(), form.submit()]);
+  assert.equal(back, 1);
+  const list = openPage("topics");
+  await list.onShow();
+  assert.equal(list.data.topics.length, initialTopicCount + 1);
+  const topic = list.data.topics.find(item => item.title === "校园运动会");
+  assert.ok(topic);
+  const page = openPage("topic", { id: topic.id });
+  await page.onShow();
+  assert.equal(page.data.items.length, 0);
+  page.add();
+  assert.equal(navigation, "/pages/topic-editor/topic-editor?topicId=" + topic.id);
+  const entry = openPage("topic-editor", { topicId: topic.id });
+  await entry.onShow();
+  entry.onRouteDone();
+  assert.equal(entry.data.topicTitle, topic.title);
+  entry.setData({ body: "最后一棒冲线" });
+  loseReply = true;
+  await Promise.all([entry.save(), entry.save()]);
+  assert.equal(writes, 1);
+  assert.match(entry.data.error, /超时/);
+  await entry.save();
+  assert.equal(back, 2);
+  failRead = true;
+  await page.onShow();
+  assert.match(page.data.error, /连接失败/);
+  failRead = false;
+  await page.retry();
+  assert.equal(page.data.error, "");
+  assert.equal(page.data.topic.postCount, 1);
+  assert.deepEqual(page.data.items.map(p => p.body), ["最后一棒冲线"]);
+});
+
+test("旧话题库启动后保留系统话题并可重复迁移", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const directory = mkdtempSync(path.join(os.tmpdir(), "moment-topic-migration-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const old = new DatabaseSync(path.join(directory, "moment.sqlite"));
+  old.exec(`CREATE TABLE topics(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL,color TEXT);
+    INSERT INTO topics VALUES(1,'收集一束光','旧主题','#fff')`);
+  old.close();
+  for (let i = 0; i < 2; i++) {
+    const { db } = createApp({ directory });
+    try {
+      const topic = db.prepare("SELECT * FROM topics WHERE id=1").get();
+      assert.equal(topic.creator_id, null);
+      assert.equal(topic.title, "收集一束光");
+    } finally { db.close(); }
+  }
 });

@@ -11,7 +11,10 @@
 | GET | /me | 已登录；返回不含密码的本人资料 |
 | PUT | /me/password | oldPassword,password；成功撤销所有会话 |
 | GET | /me/posts | 已登录；自己的非删除内容分页 |
-| GET | /topics | 主题列表，含公开内容数量 |
+| GET | /topics | 话题列表，含发起人 ID、昵称及公开投稿数 postCount |
+| POST | /topics | 已登录。必填 title（1–60 字）、description（1–300 字），返回新话题 |
+| GET | /topics/:id | 公开。返回话题、发起人及当前公开投稿数，话题不存在返回 404 |
+| GET | /topics/:id/posts | 公开。返回 {topic,items,nextCursor}。pageSize 默认 12、最大 50，续页将 nextCursor 原样传给 before，末页游标为 null |
 | GET | /tags | 最多20个公开内容标签及数量 |
 | POST | /media | 已登录；multipart字段file；返回id,url,type |
 | GET | /posts | page默认1，pageSize默认12最大50，q、tag、topic、from、to可选，tag 可重复传入 |
@@ -31,7 +34,9 @@
 | GET | /admin/stats | 管理员；totalUsers,totalPosts,totalComments,activeToday,daily,tags,asOf |
 | GET | /admin/audit | 管理员；最近100条管理操作 |
 
-分页返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
+话题投稿沿用 `POST /posts`，重试规则与普通发布相同，详见下文。编辑作品时省略 `topicId` 会保留原话题，传 `null` 可解除关联。话题作品页按创建时间和 ID 倒序排列，删除或下架作品后公开计数随之更新。
+
+使用页码的接口返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
 
 上传接受 JPEG、PNG 图片和 MP4 视频。HEIC、HEIF、AVIF 照片返回 HTTP 400，用户可将照片转换为 JPEG 或 PNG 后重新上传。
 
@@ -53,11 +58,13 @@
 
 管理员逻辑删除用户后，该用户的照片标记、普通评论及评分从公开结果、互动计数与排序中移除。恢复账号后，仍有效的互动重新显示。仅禁用登录时，该用户在他人公开作品上的已有互动保留。
 
-「共同回忆」作品页通过 `GET /topics` 取得话题 ID，用 `GET /posts?topic=<id>` 分页浏览投稿。「添加回忆」发布时将同一个 ID 放入 `topicId`，投稿的照片留言按作品和图片 ID 读取。
+「共同回忆」的小程序作品页使用 `GET /topics/:id/posts`，通过 `nextCursor` 续页。网页使用 `GET /posts?topic=<id>`，可按页码和所选排序浏览同一批投稿。两端「添加回忆」时均将话题 ID 放入 `topicId`，照片留言按作品和图片 ID 读取。
 
 普通发布和话题投稿都可携带 `requestId`，取值为 1–100 个英文字母、数字、下划线或短横线。同一作者的一次投稿沿用同一标识，服务端只创建一条作品。原样重试返回当前详情，已封存返回封存卡，已下架或删除返回 404。省略标识时，每次成功请求都会新建作品。
 
 双端首次发送时附上正整数 `requestRevision: 1`。未收到成功响应时，原样重试沿用修订号，修改内容后再发则递增。服务端原子地创建或修订同一作品。较旧的修订或同一修订号携带不同内容返回 409。封存中的作品以及已从详情页单独编辑过的作品也会拒绝发布表单的内容修改。旧客户端仅传 `requestId` 时仍可原样重试，更改内容返回 409。
+
+从旧话题版本升级后，历史发布回执仍可确认原投稿。需要修改这些作品时，从作品详情进入编辑，以保留作者在投稿后做过的修改。
 
 发布可以附带 `unlockAt`，取值为带时区的未来 ISO 8601 时间，例如 `2030-05-01T09:30:00+08:00`。服务端保存 UTC，在作品响应中返回 `unlockAt` 和 `sealed`。普通作品的值为 `null` 和 `false`。更新省略 `unlockAt` 时保留原值。封存期间作者可以删除作品，编辑返回 409。
 

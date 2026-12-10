@@ -5,7 +5,9 @@
     "pages/me/me",
     "pages/auth/auth",
     "pages/detail/detail",
+    "pages/topics/topics",
     "pages/topic/topic",
+    "pages/topic-form/topic-form",
     "pages/topic-editor/topic-editor"
   ],
   "window": {

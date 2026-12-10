@@ -7,7 +7,7 @@
   <view class="heading">{{topicForm ? '添加回忆' : '今天，想留下什么？'}}</view>
   <view class="field">
     <view class="label">给片刻起个名字</view>
-    <input value="{{title}}" data-key="title" bindinput="input" maxlength="60" disabled="{{busy}}" placeholder="下课以后，去看一场日落" />
+    <input value="{{title}}" data-key="title" bindinput="input" maxlength="60" disabled="{{busy}}" placeholder="{{topicForm ? '选填，默认使用话题名称' : '下课以后，去看一场日落'}}" />
   </view>
   <view class="field">
     <view class="label">此刻的故事</view>

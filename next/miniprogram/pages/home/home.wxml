@@ -13,7 +13,7 @@
     <view class="feed-heading">
       <view class="feed-title">片刻广场 <text class="count">{{total}} 个片刻</text></view>
       <view class="toolbar">
-        <button wx:if="{{memoryTopic}}" class="toolbar-button memory-topic" size="mini" bindtap="openMemoryTopic">共同回忆</button>
+        <navigator class="toolbar-button memory-topic" url="/pages/topics/topics" aria-label="共同回忆，浏览与发起话题">共同回忆</navigator>
         <button size="mini" class="toolbar-button {{filtersOpen ? 'active' : ''}}" bindtap="toggleFilters">{{filtersOpen ? '收起筛选' : '筛选'}}</button>
         <picker class="sort" range="{{sortOptions}}" value="{{sortIndex}}" bindchange="changeSort" aria-label="内容排序">{{sortOptions[sortIndex]}} ﹀</picker>
       </view>

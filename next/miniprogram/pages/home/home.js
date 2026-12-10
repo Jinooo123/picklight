@@ -82,15 +82,7 @@ Page({
   },
   chooseTopic() {
     const topic = this.data.featuredTopic;
-    if (topic && topic.id === this.data.memoryTopic?.id) return this.openMemoryTopic();
     if (topic) return this.applyFilters({ topicIndex: 1, topicId: topic.id });
-  },
-  openMemoryTopic() {
-    const topic = this.data.memoryTopic;
-    if (topic && !this.openingMemory) {
-      this.openingMemory = true;
-      wx.navigateTo({ url: "/pages/topic/topic?id=" + topic.id, complete: () => { this.openingMemory = false; } });
-    }
   },
   tag(e) {
     const tag = e.currentTarget.dataset.tag;
@@ -136,7 +128,6 @@ Page({
       const topicIndex = topicOptions.findIndex(topic => topic.id === this.data.topicId);
       this.setData({
         topicOptions, featuredTopic: topics[0] || null,
-        memoryTopic: topics.find(t => t.title === "共同回忆") || null,
         topicIndex: Math.max(0, topicIndex), topicError: "",
       });
       if (topicIndex < 0) return this.applyFilters({ topicId: "" });

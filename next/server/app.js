@@ -61,12 +61,13 @@ export function createApp({
     all = (q, ...p) => db.prepare(q).all(...p),
     run = (q, ...p) => db.prepare(q).run(...p);
   transaction("BEGIN IMMEDIATE", () => {
+    if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id"))
+      db.exec("ALTER TABLE topics ADD COLUMN creator_id INTEGER REFERENCES users(id)");
     if (!all("PRAGMA table_info(posts)").some(column => column.name === "unlock_at"))
       db.exec("ALTER TABLE posts ADD COLUMN unlock_at TEXT");
     if (!all("PRAGMA table_info(post_requests)").some(column => column.name === "revision")) {
-      db.exec("ALTER TABLE post_requests ADD COLUMN revision INTEGER DEFAULT 1");
-      // 旧版发布请求只能创建作品。作品后来存在修改记录时，保留详情编辑的结果。
-      db.exec("UPDATE post_requests SET revision=NULL WHERE post_id IN (SELECT id FROM posts WHERE updated_at<>created_at)");
+      // 旧协议仅支持原样确认，没有记录可安全覆盖详情编辑的修订号。
+      db.exec("ALTER TABLE post_requests ADD COLUMN revision INTEGER");
     }
   });
   const app = express();
@@ -390,14 +391,45 @@ export function createApp({
   app.get("/api/me/posts", auth, (req, res) =>
     ok(res, listing(req, false, true)),
   );
-  app.get("/api/topics", (req, res) =>
-    ok(
-      res,
-      all(
-        `SELECT t.*,(SELECT count(*) FROM posts p JOIN users u ON u.id=p.user_id WHERE p.topic_id=t.id AND ${publicPostSQL}) postCount FROM topics t ORDER BY id`,
-      ),
-    ),
-  );
+  const publicTopicPosts = `FROM posts p JOIN users u ON u.id=p.user_id
+    WHERE ${publicPostSQL}`;
+  const topicSelect = `SELECT t.*, creator.nickname AS creatorName,
+    (SELECT count(*) ${publicTopicPosts} AND p.topic_id=t.id) AS postCount
+    FROM topics t LEFT JOIN users creator ON creator.id=t.creator_id`;
+  function getTopic(id) {
+    const topic = one(topicSelect + " WHERE t.id=?", id);
+    if (!topic) fail(404, "话题不存在");
+    return topic;
+  }
+  app.get("/api/topics", (req, res) => ok(res, all(topicSelect + " ORDER BY t.id")));
+  app.post("/api/topics", auth, (req, res) => {
+    const title = text(req.body?.title, 60);
+    const description = text(req.body?.description, 300);
+    const created = run("INSERT INTO topics(title,description,creator_id) VALUES(?,?,?)",
+      title, description, req.user.id);
+    ok(res, getTopic(Number(created.lastInsertRowid)));
+  });
+  app.get("/api/topics/:id", (req, res) => ok(res, getTopic(req.params.id)));
+  app.get("/api/topics/:id/posts", (req, res) => {
+    const topic = getTopic(req.params.id);
+    const [, size] = page(req);
+    let boundary = "";
+    const params = [topic.id];
+    if (req.query.before !== undefined) {
+      const parts = String(req.query.before).split("~");
+      const [time, id] = parts;
+      if (parts.length !== 2 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(time)
+        || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))
+        fail(400, "翻页位置无效");
+      boundary = " AND (p.created_at,p.id) < (?,?)";
+      params.push(time, Number(id));
+    }
+    const rows = all(`SELECT p.* ${publicTopicPosts} AND p.topic_id=? ${boundary}
+      ORDER BY p.created_at DESC,p.id DESC LIMIT ?`, ...params, size + 1);
+    const items = rows.slice(0, size).map(row => mapped(row));
+    const last = items.at(-1);
+    ok(res, { topic, items, nextCursor: rows.length > size ? last.created_at + "~" + last.id : null });
+  });
   app.get("/api/tags", (req, res) =>
     ok(
       res,
@@ -536,7 +568,7 @@ export function createApp({
       fail(400, "视频不能与其他媒体混发");
     const topicId = b.topicId === undefined ? existing?.topic_id : b.topicId;
     const topic = topicId == null || topicId === "" ? null : Number(topicId);
-    if (topic !== null && (!Number.isSafeInteger(topic) || !one("SELECT id FROM topics WHERE id=?", topic)))
+    if (topic !== null && (!Number.isSafeInteger(topic) || topic < 1 || !one("SELECT id FROM topics WHERE id=?", topic)))
       fail(400, "主题不存在");
     if (id) {
       run(
@@ -592,7 +624,10 @@ export function createApp({
           if (previous.revision !== null && requestRevision !== undefined && requestRevision < previous.revision)
             fail(409, "已收到更新的投稿，请查看已发布作品");
           const newer = previous.revision !== null && requestRevision !== undefined && requestRevision > previous.revision;
-          if (previous.payload_hash !== payloadHash) {
+          // 旧版话题投稿只记录五个原始字段的摘要，不含开启时间。
+          const samePayload = previous.payload_hash === payloadHash ||
+            (unlockAt == null && previous.payload_hash === digest(JSON.stringify([title, body, tags, topicId, mediaIds])));
+          if (!samePayload) {
             if (previous.revision === null) fail(409, "作品已另行编辑，请打开已发布作品确认修改");
             if (!newer) fail(409, "同一请求标识不能提交不同的作品");
             save(req, post);
@@ -955,7 +990,7 @@ export function createApp({
   run(
     `INSERT INTO topics(title,description)
      SELECT '共同回忆','用照片和文字一起记录共同经历的时刻。'
-     WHERE NOT EXISTS(SELECT 1 FROM topics WHERE title='共同回忆')`,
+     WHERE NOT EXISTS(SELECT 1 FROM topics WHERE title='共同回忆' AND creator_id IS NULL)`,
   );
   return { app, db };
 }
