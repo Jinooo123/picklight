@@ -6,28 +6,40 @@
     <button class="control link photo-back" bindtap="close" disabled="{{saving}}"><text class="chevron left" aria-hidden="true"></text>{{returnToComment ? '返回评论' : '返回详情'}}</button>
   </view>
   <view class="photo-frame">
-    <view class="photo-stage">
+    <view class="photo-stage {{portrait ? 'portrait' : ''}}">
       <block wx:for="{{photos}}" wx:key="id">
         <image wx:if="{{item.id === mediaId && !imageError}}" class="photo-image" src="{{item.url}}" mode="aspectFit"
           data-id="{{item.id}}" bindload="imageLoaded" binderror="imageFailed" />
       </block>
       <button wx:if="{{imageError}}" class="control image-error" bindtap="retryImage">重新加载照片</button>
-      <view wx:if="{{bounds}}" class="photo-surface {{picking ? 'picking' : ''}}"
-        style="width:{{bounds.width}}px;height:{{bounds.height}}px" catchtap="tapPhoto" catchlongpress="startNote">
-        <block wx:if="{{markersVisible}}">
-          <button wx:for="{{markers}}" wx:key="id" class="control photo-marker {{selected && selected.x === item.x && selected.y === item.y ? 'active' : ''}}"
-            style="left:{{item.x * 100}}%;top:{{item.y * 100}}%" data-id="{{selected && selected.x === item.x && selected.y === item.y ? selectedId : item.id}}"
+      <view wx:if="{{bounds}}" class="photo-surface {{picking ? 'picking' : ''}} {{zoom ? 'zoom' : ''}}"
+        style="width:{{bounds.width}}px;height:{{bounds.height}}px" catchtap="startNote" catchlongpress="startNote">
+        <view class="photo-plane" style="transform:{{zoom || 'none'}}">
+        <image wx:if="{{zoom}}" class="photo-image" mode="scaleToFill" src="{{photos[index].url}}" />
+        <image wx:for="{{layers}}" wx:key="key" data-key="{{item.key}}" aria-hidden="true" class="region-overlay"
+          style="opacity:{{layerState === 'ready' ? 1 : 0}}" src="{{item.src}}" mode="scaleToFill"
+          bindload="layerSettled" binderror="layerSettled" />
+        <block wx:if="{{!picking && (refining >= 0 || points.length > 1)}}">
+          <view wx:for="{{points}}" wx:key="index" class="adjust-point {{item.label ? '' : 'minus'}}"
+            style="left:{{item.x * 100}}%;top:{{item.y * 100}}%">{{item.label ? '+' : '−'}}</view>
+        </block>
+        <block wx:if="{{markersVisible && refining < 0 && !zoom}}">
+          <button wx:for="{{markers}}" wx:key="id" class="control photo-marker {{selected && selected.key === item.key ? 'active' : ''}}"
+            style="left:{{item.x * 100}}%;top:{{item.y * 100}}%" data-marker="{{item.key}}" data-id="{{item.id}}"
             catchtap="selectNote" hover-class="none" aria-label="{{item.count > 1 ? '同一位置有 ' + item.count + ' 条留言，点击查看' : '标记' + item.number + '，查看' + item.author + '的留言'}}"><view class="marker-ring" aria-hidden="true"></view></button>
         </block>
-        <view wx:if="{{draft && !loading && !error}}" class="draft-marker" style="left:{{draft.x * 100}}%;top:{{draft.y * 100}}%" aria-hidden="true"></view>
-        <view wx:for="{{pulses}}" wx:key="key" class="point-pulse" aria-hidden="true"
+        <view wx:if="{{draft && !picking && layerState !== 'ready' && !loading && !error}}" class="draft-marker" style="left:{{draft.x * 100}}%;top:{{draft.y * 100}}%" aria-hidden="true"></view>
+        <view wx:if="{{zoom && selected && !pulses.length && layerState === 'failed'}}" class="draft-marker" style="left:{{selected.x * 100}}%;top:{{selected.y * 100}}%" aria-hidden="true"></view>
+        <view wx:for="{{pulses}}" wx:key="key" wx:if="{{!draft && !picking && layerState !== 'ready'}}" class="point-pulse {{selected.regionId ? 'region-point' : ''}}" aria-hidden="true"
           style="left:{{item.x * 100}}%;top:{{item.y * 100}}%"></view>
+        </view>
       </view>
     </view>
     <view class="marker-bar">
       <view class="frame-actions">
         <button class="control full-image" bindtap="fullImage" disabled="{{saving}}" aria-label="查看原图">查看原图</button>
-        <button wx:if="{{notes.length && !imageError}}" class="control marker-toggle" bindtap="toggleMarkers" aria-label="{{markersVisible ? '隐藏照片标记' : '显示照片标记'}}">
+        <button wx:if="{{canZoom && !draft && !picking}}" class="control marker-toggle" bindtap="toggleFocus">{{zoom ? '还原视野' : '聚焦区域'}}</button>
+        <button wx:if="{{notes.length && !imageError && !zoom}}" class="control marker-toggle" bindtap="toggleMarkers" aria-label="{{markersVisible ? '隐藏照片标记' : '显示照片标记'}}">
           {{markersVisible ? '隐藏标记' : '显示标记'}}
         </button>
       </view>
@@ -38,24 +50,31 @@
       </view>
     </view>
   </view>
-  <view wx:if="{{selected && !picking}}" class="selected-note">
+  <view wx:if="{{layerState === 'failed'}}" class="gesture-hint">轮廓加载失败，仍可查看留言。</view>
+  <view wx:if="{{selected && !picking && !draft}}" class="selected-note">
     <text class="number">{{selectedNumber}}</text>
     <view class="note-copy">
       <view wx:for="{{[selected]}}" wx:key="id" wx:for-item="note" class="reading-copy">
         <view class="note-byline"><text class="author">{{note.author}}</text>
+          <text wx:if="{{note.objectLabel}}" class="object-label">{{note.objectLabel}}</text>
           <text wx:if="{{savedId === note.id}}" class="saved-label">✓ 留言已保存</text>
         </view>
         <view class="body">{{note.body}}</view>
       </view>
       <view wx:if="{{pointMembers.length > 1}}" class="point-notes">
-        <text class="point-label">同一位置 · {{pointMembers.length}} 条留言</text>
+        <text class="point-label">{{selected.regionId ? '同一区域' : '同一位置'}} · {{pointMembers.length}} 条留言</text>
         <scroll-view class="point-members" scroll-x scroll-into-view="point-note-{{selectedId}}">
           <button wx:for="{{pointMembers}}" wx:key="id" id="point-note-{{item.id}}" data-id="{{item.id}}"
             class="control point-member {{item.id === selectedId ? 'current' : ''}}" bindtap="selectNote"
             aria-label="阅读第 {{item.number}} 号留言" aria-role="radio" aria-checked="{{item.id === selectedId}}">#{{item.number}}</button>
         </scroll-view>
       </view>
-      <button wx:if="{{!draft}}" class="control same-point" bindtap="composeAtSelected" disabled="{{saving || loading || !bounds || error || writeState}}">在此留言</button>
+      <button wx:if="{{!draft}}" class="control same-point" bindtap="composeAtSelected" disabled="{{saving || loading || !bounds || error || writeState}}">{{selected.regionId ? '在此区域留言' : '在此留言'}}</button>
+      <view class="layer-links" wx:if="{{related.length || selected.subject}}">
+        <button wx:for="{{related}}" wx:key="id" class="control" data-id="{{item.id}}" bindtap="selectNote">{{item.label}}</button>
+        <button wx:if="{{selected.subject}}" class="control" bindtap="toggleMemories">{{memories.length ? '收起' : '同主题回忆'}} · {{selected.subject}}</button>
+        <button wx:for="{{memories}}" wx:key="noteId" class="control memory" bindtap="openMemory" data-index="{{index}}">{{item.date}} · {{item.title}} · {{item.total}} 条</button>
+      </view>
     </view>
   </view>
   <view class="photo-controls">
@@ -65,23 +84,71 @@
       <button class="control link photo-next" bindtap="move" data-step="1" disabled="{{index + 1 === photos.length || saving}}">下一张<text class="chevron" aria-hidden="true"></text></button>
     </view>
   </view>
-  <view wx:if="{{picking}}" class="pick-hint">轻触照片选择留言位置</view>
-  <view wx:elif="{{!selected && !draft && bounds && !loading && !error}}" class="gesture-hint">也可以长按照片直接留言。</view>
+  <view wx:if="{{picking}}" class="pick-hint">{{photos[index].canSegment ? '点一下想留言的物体，自动识别轮廓。' : '轻触照片选择留言位置'}}</view>
+  <view wx:elif="{{refining >= 0}}" class="pick-hint">轻触照片{{refining ? '增加保留点' : '标出需要排除的位置'}}，再次点击当前工具可取消。</view>
+  <view wx:elif="{{bounds && !loading && !error && !writeState && (draft ? notes.length : markersVisible || !selected)}}" class="gesture-hint">{{draft ? '选中其他留言并确认后，可将草稿移到该位置。' : markersVisible ? '重复点击标记可切换重叠区域。' : objectCount ? '点已有物体读留言，长按照片可重新选点。' : photos[index].canSegment ? '点照片中的物体，自动识别轮廓并按物体分组。' : '轻触照片选点留言。'}}</view>
   <view wx:if="{{draft && !picking && !loading && !error}}" class="note-compose">
+    <view class="region-controls" wx:if="{{(photos[index].canSegment || draft.regionId || needsRegionChoice) && !writeState}}">
+      <block wx:if="{{segmenting}}">
+        <text class="segment-status">正在识别物体，可先写留言…</text>
+        <button class="control" bindtap="cancelSegment">{{draft.regionId ? '取消识别' : '仅点选'}}</button>
+      </block>
+      <block wx:elif="{{draft.regionId}}">
+        <image wx:if="{{!expired && candidateTiles.length === 1}}" class="cutout single-candidate" mode="aspectFit" aria-hidden="true"
+          src="{{candidateTiles[0].src}}" data-index="0" data-id="{{candidateTiles[0].regionId}}" binderror="candidateFailed" />
+        <text wx:if="{{expired}}">选区已失效</text>
+        <text wx:else>{{candidateTiles.length > 1 ? '点选轮廓' : '已选物体'}}{{candidateCount > 1 ? ' ' + (candidateIndex + 1) + ' / ' + candidateCount : ''}}</text>
+        <button class="control" wx:if="{{expired && photos[index].canSegment}}" disabled="{{saving}}" bindtap="segment">按原条件重新识别</button>
+        <button class="control" wx:if="{{!expired && candidateCount > 1 && !candidateTiles.length}}" disabled="{{saving}}" bindtap="switchRegion">换一个</button>
+        <button class="control" disabled="{{saving}}" bindtap="restorePoint">仅点选</button>
+        <view wx:if="{{!expired && candidateTiles.length > 1}}" class="candidate-strip" aria-role="radiogroup" aria-label="物体轮廓">
+          <button wx:for="{{candidateTiles}}" wx:key="regionId" class="control candidate {{candidateIndex === index ? 'chosen' : ''}}"
+            aria-role="radio" aria-label="轮廓 {{index + 1}}" aria-checked="{{candidateIndex === index}}" disabled="{{saving}}"
+            data-index="{{index}}" data-id="{{item.regionId}}" bindtap="switchRegion">
+            <image wx:if="{{item.src}}" mode="aspectFit" class="candidate-image" aria-hidden="true" src="{{item.src}}"
+              data-index="{{index}}" data-id="{{item.regionId}}" binderror="candidateFailed" />
+            <view wx:else>{{index + 1}}</view>
+            <view wx:if="{{candidateIndex === index}}" class="candidate-check" aria-hidden="true">✓</view>
+          </button>
+        </view>
+        <view class="layer-links" wx:if="{{photos[index].canSegment && !expired}}">
+          <button wx:for="{{[1,0]}}" wx:key="*this" data-label="{{item}}" class="control {{refining === item ? 'active' : ''}}"
+            disabled="{{saving || points.length >= 8}}" bindtap="toggleCorrection">{{item ? '＋ 加选' : '− 排除'}}</button>
+          <button class="control" disabled="{{saving || !canUndo}}" bindtap="undoRefinement">撤销</button>
+          <text>{{points.length}} / 8 点</text>
+          <text class="segment-status" wx:if="{{draft.matched && draft.matched !== concept}}">识别结果 · {{draft.matched}}</text>
+        </view>
+      </block>
+      <block wx:else>
+        <input wx:if="{{photos[index].canSegment}}" value="{{concept}}" maxlength="31" disabled="{{saving}}" placeholder="可填名称，如手表、相机"
+          aria-label="要识别的物体名称" bindinput="inputConcept" bindconfirm="segment" confirm-type="search" />
+        <button wx:if="{{photos[index].canSegment}}" class="control" disabled="{{saving || !bounds}}" bindtap="segment">{{concept ? '按名称查找' : needsRegionChoice ? '重新识别' : '识别物体'}}</button>
+        <button wx:if="{{needsRegionChoice}}" class="control" disabled="{{saving}}" bindtap="restorePoint">仅点选</button>
+      </block>
+      <input wx:if="{{segmenting || draft.regionId || needsRegionChoice}}" class="subject" maxlength="31" value="{{subject}}" aria-label="物体名称"
+        placeholder="{{needsRegionChoice && !segmenting ? '保存选区时的物体名称（选填）' : '物体名称（选填，如手表、钟楼）'}}" disabled="{{saving || (needsRegionChoice && !photos[index].canSegment)}}" bindinput="inputSubject" />
+      <view wx:if="{{draft.regionId && !segmenting && !expired}}" class="group-hint">{{draftGroup ? '在「' + draftGroup.label + '」留言 · 已有 ' + draftGroup.count + ' 条' : quickPick && refining === -1 ? '可直接点照片里的其他物体，保存后按物体分组。' : '保存后，这个物体的留言会在下方单独分组。'}}</view>
+    </view>
+    <view wx:if="{{needsRegionChoice && !photos[index].canSegment}}" class="note-error">识别暂不可用，选择「仅点选」可保留坐标和正文。</view>
+    <view wx:elif="{{segmentMessage}}" class="note-error">{{segmentMessage}}</view>
     <textarea class="note-input" value="{{body}}" bindinput="input" bindblur="blurInput" maxlength="-1" focus="{{focusInput}}"
-      disabled="{{saving || !!writeState}}" placeholder="在这个位置留一句话…" aria-label="照片留言" />
+      disabled="{{saving || !!writeState}}" placeholder="{{draft.regionId || segmenting || needsRegionChoice ? '给这个物体留句话…' : '在这个位置留一句话…'}}" aria-label="照片留言" />
     <view wx:if="{{writeError}}" class="note-error">{{writeError}}</view>
     <view class="compose-controls">
       <text class="character-count {{bodyLength > 500 ? 'note-error' : ''}}">{{bodyLength}} / 500 字</text>
       <button class="control link" bindtap="cancel" disabled="{{saving}}">{{writeState ? '放弃这条，另写' : '取消'}}</button>
-      <button wx:if="{{writeState !== 'ended'}}" class="control note-save" bindtap="save" loading="{{saving}}" disabled="{{saving || !bodyLength || bodyLength > 500}}">{{writeState === 'unconfirmed' ? '重新确认' : '保存留言'}}</button>
+      <button wx:if="{{writeState !== 'ended'}}" class="control note-save" bindtap="save" loading="{{saving}}" disabled="{{saving || segmenting || needsRegionChoice || expired || !bodyLength || bodyLength > 500}}">{{writeState === 'unconfirmed' ? '重新确认' : '保存留言'}}</button>
     </view>
   </view>
-  <view class="notes-heading" aria-role="heading">本图留言 <text class="note-count">{{query || mine ? notes.length + ' / ' + totalNotes : totalNotes}}</text></view>
+  <view class="notes-heading" aria-role="heading">本图留言 <text class="note-count">{{query || mine ? notes.length + ' / ' + totalNotes : totalNotes}} 条{{objectCount ? ' · ' + objectCount + ' 个物体' : ''}}</text></view>
   <view wx:if="{{totalNotes}}" class="note-filters">
+    <view wx:if="{{objectCount}}" class="thread-switch">
+      <button class="control {{!byTime ? 'chosen' : ''}}" data-view="objects" bindtap="switchList" aria-role="radio" aria-checked="{{!byTime}}">按物体</button>
+      <button class="control {{byTime ? 'chosen' : ''}}" data-view="time" bindtap="switchList" aria-role="radio" aria-checked="{{byTime}}">按时间</button>
+    </view>
     <view class="search-field">
       <icon type="search" size="15" color="#66736a" aria-hidden="true" />
-      <input class="note-search" type="text" value="{{query}}" placeholder="#编号 或关键词" aria-label="搜索作者、留言或编号"
+      <input class="note-search" type="text" value="{{query}}" placeholder="#编号、物体或关键词" aria-label="搜索作者、物体、留言或编号"
       maxlength="-1" confirm-type="search" bindinput="searchNotes" />
     </view>
     <view class="filter-controls">
@@ -95,15 +162,33 @@
   <view wx:elif="{{loading}}" class="list-state">正在加载留言…</view>
   <view wx:elif="{{!totalNotes}}" class="list-state">这张照片还没有留言。</view>
   <view wx:elif="{{!notes.length}}" class="empty-results">没有符合条件的留言</view>
-  <view wx:for="{{notes}}" wx:key="id" class="note-row {{selectedId === item.id ? 'selected-row' : ''}}"
-    data-id="{{item.id}}" data-locate="true" bindtap="selectNote" hover-class="note-pressed" aria-role="button">
-    <text class="number">{{item.number}}</text>
-    <view class="note-copy">
-      <view class="note-byline"><text class="author">{{item.author}}</text>
-        <button wx:if="{{item.user_id === userId || role === 'ADMIN'}}" class="control link note-remove"
-          data-id="{{item.id}}" catchtap="remove" disabled="{{saving}}">删除</button>
-      </view>
-      <view class="body">{{item.body}}</view>
+  <block wx:for="{{notes}}" wx:key="id">
+    <view wx:if="{{item.thread}}" class="thread-head {{item.regionId && item.regionId === selected.regionId ? 'thread-active' : ''}}">
+      <button wx:if="{{item.regionId}}" class="control thread-title" data-id="{{item.id}}" data-locate="true" bindtap="selectNote"
+        aria-label="定位到{{item.thread.label}}，{{item.thread.count}} 条留言">
+        <image wx:if="{{item.thread.hasCutout}}" class="cutout" mode="aspectFit" lazy-load aria-hidden="true"
+          src="{{regionBase + item.regionId + '/cutout'}}" data-index="{{index}}" data-key="{{item.thread.key}}" data-base="{{regionBase}}" binderror="cutoutFailed" />
+        <view class="thread-copy"><view class="thread-name">{{item.thread.label}}</view><view class="thread-count">{{item.thread.count}} 条留言</view></view>
+      </button>
+      <view wx:else class="thread-copy"><view class="thread-name">{{item.thread.label}}</view><view class="thread-count">{{item.thread.count}} 条留言</view></view>
+      <button wx:if="{{item.regionId && !draft && !picking}}" class="control thread-compose" data-id="{{item.id}}" bindtap="composeAtThread"
+        disabled="{{saving || loading || !bounds || error}}" aria-label="在{{item.thread.label}}留言">在此留言</button>
+      <button wx:if="{{item.thread.count > 1}}" class="control thread-fold" data-key="{{item.thread.key}}" bindtap="toggleThread"
+        aria-expanded="{{!folded[item.thread.key]}}" aria-label="{{folded[item.thread.key] ? '展开' : '收起'}}{{item.thread.label}}的留言">
+        <text class="chevron {{folded[item.thread.key] ? '' : 'down'}}" aria-hidden="true"></text>
+      </button>
     </view>
-  </view>
+    <view wx:if="{{byTime || !objectCount || item.thread.count === 1 || !folded[item.regionId || 'points']}}" class="note-row {{selectedId === item.id ? 'selected-row' : ''}}"
+      data-id="{{item.id}}" data-locate="true" bindtap="selectNote" hover-class="note-pressed" aria-role="button">
+      <text class="number">{{item.number}}</text>
+      <view class="note-copy">
+        <view class="note-byline"><text class="author">{{item.author}}</text>
+          <text wx:if="{{byTime && item.objectLabel}}" class="object-label">{{item.objectLabel}}</text>
+          <button wx:if="{{item.user_id === userId || role === 'ADMIN'}}" class="control link note-remove"
+            data-id="{{item.id}}" catchtap="remove" disabled="{{saving}}">删除</button>
+        </view>
+        <view class="body">{{item.body}}</view>
+      </view>
+    </view>
+  </block>
 </view>

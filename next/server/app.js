@@ -1,4 +1,6 @@
 import { installDemoPhotos } from "./demo-photos.js";
+import { hasVideoData } from "./mp4.js";
+import { createRegionStore, parsePrompt, subjectTerms } from "./sam3/regions.js";
 import express from "express";
 import multer from "multer";
 import { DatabaseSync } from "node:sqlite";
@@ -12,6 +14,9 @@ import {
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
+const compress = promisify(gzip);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicPostSQL = "p.status='PUBLISHED' AND u.status='ACTIVE'";
 const hash = (p) => {
@@ -44,10 +49,12 @@ function isoMediaFormat(buffer) {
   }
   if (mp4) return "mp4";
 }
+
 export function createApp({
   directory = path.join(root, "data"),
   seed = false,
   clock = () => Date.now(),
+  segmenter = null,
 } = {}) {
   mkdirSync(directory, { recursive: true });
   const uploads = path.join(directory, "uploads");
@@ -68,6 +75,15 @@ export function createApp({
   const openedPostSQL = (asOf = now()) =>
     `(p.unlock_at IS NULL OR p.unlock_at <= '${asOf.replaceAll("'", "''")}')`;
   transaction("BEGIN IMMEDIATE", () => {
+    const regionFields = new Set(all("PRAGMA table_info(photo_regions)").map(column => column.name));
+    for (const field of ["shape", "geometry", "cutout"]) {
+      if (!regionFields.has(field)) db.exec(`ALTER TABLE photo_regions ADD COLUMN ${field} BLOB`);
+    }
+    if (!all("PRAGMA table_info(comment_photo_anchors)").some(column => column.name === "subject"))
+      db.exec("ALTER TABLE comment_photo_anchors ADD COLUMN subject TEXT");
+    db.exec("CREATE INDEX IF NOT EXISTS anchors_subject ON comment_photo_anchors(subject COLLATE NOCASE) WHERE subject IS NOT NULL");
+    if (!all("PRAGMA table_info(comment_photo_anchors)").some(column => column.name === "region_id"))
+      db.exec("ALTER TABLE comment_photo_anchors ADD COLUMN region_id TEXT REFERENCES photo_regions(id)");
     if (!all("PRAGMA table_info(media)").some(column => column.name === "position")) {
       db.exec("ALTER TABLE media ADD COLUMN position INTEGER NOT NULL DEFAULT 0");
       db.exec("UPDATE media SET position=(SELECT count(*) FROM media prior WHERE prior.post_id=media.post_id AND prior.id<media.id) WHERE post_id IS NOT NULL");
@@ -94,7 +110,19 @@ export function createApp({
   const fail = (status, message) => {
     throw Object.assign(new Error(message), { status });
   };
-  const ok = (res, data) => res.json({ code: 0, message: "成功", data });
+  const success = data => ({ code: 0, message: "成功", data });
+  const ok = (res, data) => res.json(success(data));
+  // 图层掩码含有大量重复数据。保留原 JSON 协议，按客户端能力异步压缩。
+  async function sendLayers(req, res, data) {
+    res.vary("Accept-Encoding");
+    if (!data.length || req.acceptsEncodings("gzip", "identity") !== "gzip")
+      return ok(res, data);
+    const json = JSON.stringify(success(data));
+    res.type("json");
+    if (Buffer.byteLength(json) < 4096) return res.send(json);
+    const encoded = await compress(json, { level: 3 });
+    if (!res.destroyed) res.set("Content-Encoding", "gzip").send(encoded);
+  }
   const words = () =>
     readFileSync(path.join(root, "server/blocked-words.txt"), "utf8")
       .split(/\r?\n/)
@@ -127,13 +155,16 @@ export function createApp({
     status: u.status,
     createdAt: u.created_at,
   });
-  function auth(req, res, next) {
+  function sessionUser(req) {
     const token = (req.headers.authorization || "").replace(/^Bearer /, "");
-    req.user = one(
+    return one(
       "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
       digest(token),
       now(),
     );
+  }
+  function auth(req, res, next) {
+    req.user = sessionUser(req);
     if (!req.user || req.user.status !== "ACTIVE")
       return next(Object.assign(new Error("请重新登录"), { status: 401 }));
     next();
@@ -259,10 +290,14 @@ export function createApp({
       params.push(id);
     }
     if (req.query.q) {
+      const terms = subjectTerms(String(req.query.q));
       where.push(
-        `(u.nickname LIKE ? OR (${opened} AND (p.title LIKE ? OR p.body LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?))))`,
+        `(u.nickname LIKE ? OR (${opened} AND (p.title LIKE ? OR p.body LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?)
+          OR EXISTS (SELECT 1 FROM visible_comments c JOIN comment_photo_anchors a ON a.comment_id=c.id
+                     JOIN media m ON m.id=a.media_id AND m.post_id=c.post_id
+                     WHERE c.post_id=p.id AND (a.subject LIKE ? OR a.subject COLLATE NOCASE IN (${terms.map(() => "?").join(",")}))))))`,
       );
-      params.push(...Array(4).fill("%" + req.query.q + "%"));
+      params.push(...Array(5).fill("%" + req.query.q + "%"), ...terms);
     }
     if (req.query.tag) {
       const tags = [].concat(req.query.tag).filter(Boolean);
@@ -462,6 +497,7 @@ export function createApp({
     );
   });
   app.get("/api/posts", (req, res) => ok(res, listing(req)));
+  const canInfer = () => !!segmenter && segmenter.available?.() !== false;
   app.get("/api/posts/:id", (req, res) => {
     const token = String(req.headers.authorization || "").replace(
       /^Bearer /,
@@ -482,7 +518,10 @@ export function createApp({
            WHERE c.post_id=? GROUP BY a.media_id`, post.id,
         );
         const byMedia = new Map(counts.map(row => [row.media_id, row.total]));
-        for (const photo of photos) photo.noteCount = byMedia.get(photo.id) ?? 0;
+        for (const photo of photos) {
+          photo.noteCount = byMedia.get(photo.id) ?? 0;
+          if (canInfer()) photo.canSegment = true;
+        }
       }
       return post;
     });
@@ -510,6 +549,7 @@ export function createApp({
       const format = isoMediaFormat(b);
       if (format === "image") fail(400, "暂不支持 HEIC、HEIF 或 AVIF 照片，请转为 JPEG 或 PNG 后再上传");
       if (format !== "mp4") fail(400, "仅支持 JPEG、PNG 图片和 MP4 视频");
+      if (!hasVideoData(b)) fail(400, "视频不完整或没有画面，请重新选择可播放的 MP4 视频");
       ext = format;
       type = "video";
     }
@@ -730,23 +770,103 @@ export function createApp({
     if (changed) event(req.user, "RATING_UPSERT");
     ok(res, mapped(visible(postId), req.user.id));
   });
+  // 历史视频留言继续以普通评论显示。只给当前作品的照片返回定位信息。
   const publicComments = `
     SELECT c.id,c.body,c.user_id,c.author,c.created_at,
-           a.media_id AS mediaId,a.x,a.y
+           a.media_id AS mediaId,a.x,a.y,a.region_id AS regionId,a.subject
     FROM visible_comments c
-    LEFT JOIN comment_photo_anchors a ON a.comment_id=c.id
+    LEFT JOIN comment_photo_anchors a ON a.comment_id=c.id AND EXISTS (
+      SELECT 1 FROM media m WHERE m.id=a.media_id AND m.type='image' AND m.post_id=c.post_id)
     WHERE c.post_id=?`;
-  function requirePostPhoto(postId, mediaId) {
-    if (!one("SELECT id FROM media WHERE id=? AND post_id=? AND type='image'", mediaId, postId))
-      fail(404, "照片不存在或已移除");
+  function requirePhoto(postId, mediaId) {
+    const file = one("SELECT id,url FROM media WHERE id=? AND post_id=? AND type='image'", mediaId, postId);
+    if (!file) fail(404, "照片不存在或已移除");
+    return file;
   }
+  const regions = createRegionStore(db, clockMs);
+  async function infer(req, res, file, prompt) {
+    if (!canInfer()) fail(503, "智能选区暂不可用");
+    let result;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once("close", cancel);
+    try {
+      // 推理不占用 SQLite 写事务。文件名只取自已验证的媒体记录。
+      result = await segmenter({ filename: path.resolve(uploads, path.basename(file.url)), ...prompt }, controller.signal);
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      if (e.status === 429 || e.status === 422) throw e;
+      fail(503, "智能选区暂不可用");
+    } finally {
+      res.off("close", cancel);
+    }
+    if (res.destroyed) return;
+    const user = sessionUser(req);
+    if (user?.id !== req.user.id || user.status !== "ACTIVE") fail(401, "请重新登录");
+    readablePost(req.params.id);
+    if (requirePhoto(req.params.id, file.id).url !== file.url) fail(404, "媒体已更换");
+    return result;
+  }
+  app.post("/api/posts/:id/media/:mediaId/segments", auth, async (req, res) => {
+    const post = readablePost(req.params.id);
+    const photo = requirePhoto(req.params.id, req.params.mediaId);
+    if (!/^\/uploads\/[\w.-]+\.(png|jpe?g)$/i.test(photo.url)) fail(422, "该照片暂不支持智能选区");
+    const prompt = parsePrompt(req.body);
+    const result = await infer(req, res, photo, prompt);
+    if (result) ok(res, {
+      backend: result.backend,
+      candidates: regions.preview(req.user.id, photo.id, result.candidates, prompt.points, post.id),
+    });
+  });
+  app.get("/api/posts/:id/media/:mediaId/layers", (req, res) => {
+    readablePost(req.params.id);
+    const photo = requirePhoto(req.params.id, req.params.mediaId);
+    return sendLayers(req, res, regions.layers(photo.id));
+  });
+  app.get("/api/posts/:id/media/:mediaId/hits", (req, res) => {
+    readablePost(req.params.id);
+    const photo = requirePhoto(req.params.id, req.params.mediaId);
+    const { x, y } = req.query;
+    if (![x, y].every(v => typeof v === "string" && v.trim() && Number(v) >= 0 && Number(v) <= 1))
+      fail(400, "请提供有效的照片坐标");
+    ok(res, regions.hits(photo.id, { x: Number(x), y: Number(y) }));
+  });
+  app.get("/api/region-memories", (req, res) => {
+    const terms = subjectTerms(text(req.query.subject, 31, { countCodePoints: true }));
+    ok(res, all(`SELECT p.id AS postId,m.id AS mediaId,p.title,date(p.created_at,'+8 hours') AS date,
+        a.region_id AS regionId, max(c.id) AS noteId,count(*) AS total
+      FROM comment_photo_anchors a JOIN visible_comments c ON c.id=a.comment_id
+      JOIN media m ON m.id=a.media_id AND m.post_id=c.post_id
+      JOIN posts p ON p.id=c.post_id JOIN users u ON u.id=p.user_id
+      WHERE a.subject COLLATE NOCASE IN (${terms.map(() => "?").join(",")}) AND ${publicPostSQL} AND ${openedPostSQL(now())}
+      GROUP BY p.id,m.id,a.region_id ORDER BY p.created_at DESC,p.id DESC,noteId DESC LIMIT 30`, ...terms));
+  });
+  function regionImage(req, res, cutout) {
+    const { id, mediaId, regionId } = req.params;
+    readablePost(id);
+    requirePhoto(id, mediaId);
+    const png = regions.overlay(id, mediaId, regionId, cutout);
+    if (!png) fail(404, "选区不存在");
+    res.type("png").send(Buffer.from(png));
+  }
+  app.get("/api/posts/:id/media/:mediaId/regions/:regionId", (req, res) => regionImage(req, res, false));
+  app.get("/api/posts/:id/media/:mediaId/regions/:regionId/cutout", (req, res) => regionImage(req, res, true));
   app.get("/api/posts/:id/media/:mediaId/notes", (req, res) => {
     const { id, mediaId } = req.params;
     const notes = transaction("BEGIN", () => {
       readablePost(id);
-      requirePostPhoto(id, mediaId);
-      return all(publicComments + " AND a.media_id=? ORDER BY c.id DESC", id, mediaId);
+      requirePhoto(id, mediaId);
+      return all(`SELECT c.id,c.body,c.user_id,c.author,c.created_at,
+          a.media_id AS mediaId,a.x,a.y,a.region_id AS regionId,a.subject,r.cutout IS NOT NULL AS hasCutout
+        FROM visible_comments c JOIN comment_photo_anchors a ON a.comment_id=c.id
+        LEFT JOIN photo_regions r ON r.id=a.region_id AND r.media_id=a.media_id
+        WHERE c.post_id=? AND a.media_id=? ORDER BY c.id DESC`, id, mediaId);
     });
+    for (const note of notes) {
+      if (note.hasCutout) note.hasCutout = true;
+      else delete note.hasCutout;
+      if (note.subject) note.subjectAliases = subjectTerms(note.subject);
+    }
     ok(res, notes);
   });
   app.get("/api/posts/:id/comments", (req, res) => {
@@ -773,26 +893,32 @@ export function createApp({
     const { created, photoNoteId } = transaction("BEGIN IMMEDIATE", () => {
       const p = readablePost(req.params.id);
       const body = text(req.body?.body, 500, { countCodePoints: true });
-      const { requestId, mediaId, x, y } = req.body;
+      const { requestId, mediaId, x, y, regionId = null } = req.body;
+      if (req.body.regionIds != null) fail(400, "一条留言只能选择一个物体，请提交单个选区");
+      const subject = req.body.subject ? text(req.body.subject, 31, { countCodePoints: true }) : null;
+      if (subject && !regionId) fail(400, "请先选择区域再添加物体名称");
       const hasAnchor = mediaId !== undefined || x !== undefined || y !== undefined;
+      if (req.body.trackId != null) fail(400, "视频请直接发表评论");
+      if (regionId !== null && (!hasAnchor || typeof regionId !== "string" || !/^[a-f0-9]{64}$/.test(regionId)))
+        fail(400, "照片选区无效");
       if (hasAnchor) {
         if (!Number.isSafeInteger(mediaId) || mediaId < 1 ||
             ![x, y].every(value => Number.isFinite(value) && value >= 0 && value <= 1))
-          fail(400, "照片留言需要图片 ID 和 0 到 1 之间的横纵坐标");
-        requirePostPhoto(p.id, mediaId);
+          fail(400, "定位留言需要媒体 ID 和 0 到 1 之间的横纵坐标");
+        requirePhoto(p.id, mediaId);
       }
       if (requestId !== undefined) {
         if (!validRequestId(requestId))
           fail(400, "评论请求标识无效");
         const existing = one(
-          `SELECT c.id,c.body,c.status,a.media_id AS mediaId,a.x,a.y
+          `SELECT c.id,c.body,c.status,a.media_id AS mediaId,a.x,a.y,a.region_id AS regionId,a.subject
            FROM comment_requests r JOIN comments c ON c.id=r.comment_id
            LEFT JOIN comment_photo_anchors a ON a.comment_id=c.id
            WHERE r.user_id=? AND r.post_id=? AND r.request_id=?`,
           req.user.id, p.id, requestId,
         );
         if (existing) {
-          if (existing.body !== body || existing.mediaId !== (mediaId ?? null) ||
+          if (existing.body !== body || existing.subject !== subject || existing.mediaId !== (mediaId ?? null) || existing.regionId !== regionId ||
               existing.x !== (x ?? null) || existing.y !== (y ?? null))
             fail(409, "同一请求标识不能提交不同的评论");
           if (hasAnchor && existing.status !== "ACTIVE")
@@ -800,14 +926,15 @@ export function createApp({
           return { created: false, photoNoteId: hasAnchor ? existing.id : null };
         }
       }
+      if (regionId) regions.confirm(req.user.id, p.id, mediaId, regionId, x, y);
       const comment = run(
         "INSERT INTO comments(post_id,user_id,body,created_at) VALUES(?,?,?,?)",
         p.id, req.user.id, body, now(),
       );
       if (hasAnchor)
         run(
-          "INSERT INTO comment_photo_anchors(comment_id,media_id,x,y) VALUES(?,?,?,?)",
-          comment.lastInsertRowid, mediaId, x, y,
+          "INSERT INTO comment_photo_anchors(comment_id,media_id,x,y,region_id,subject) VALUES(?,?,?,?,?,?)",
+          comment.lastInsertRowid, mediaId, x, y, regionId, subject,
         );
       if (requestId !== undefined)
         run(
@@ -977,7 +1104,8 @@ export function createApp({
     if (status === 500) console.error(e);
     res.status(status).json({
       code: status,
-      message: status === 500 ? "服务暂不可用" : e.message,
+      message: e.code === "LIMIT_FILE_SIZE" ? "文件过大，视频不能超过 30MB，图片不能超过 10MB"
+        : status === 500 ? "服务暂不可用" : e.message,
       data: null,
     });
   });

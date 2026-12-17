@@ -3,3 +3,16 @@ dist/
 data/
 uploads/
 miniprogram/project.private.config.json
+.venv-sam3/
+__pycache__/
+*.pyc
+
+# SAM 3 downloads belong in the user's model cache, never in Git.
+.cache/
+weights/
+*.safetensors
+*.onnx
+*.onnx.data*
+*.pt
+*.pth
+*.ckpt

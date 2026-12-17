@@ -19,7 +19,7 @@
       </view>
     </view>
 
-    <input class="search" value="{{q}}" bindinput="input" bindconfirm="search" placeholder="搜索片刻、作者或标签…" placeholder-class="search-placeholder" confirm-type="search" aria-label="搜索片刻" />
+    <input class="search" value="{{q}}" bindinput="input" bindconfirm="search" placeholder="搜索片刻、物体、作者或标签…" placeholder-class="search-placeholder" confirm-type="search" aria-label="搜索片刻" />
     <scroll-view wx:if="{{tags.length || reserveTagRow}}" class="tag-strip" scroll-x aria-hidden="{{reserveTagRow}}">
       <button wx:if="{{reserveTagRow}}" size="mini" class="chip filter-button tag-placeholder" disabled aria-hidden="true">标签</button>
       <button wx:for="{{tags}}" wx:key="name" size="mini" class="chip filter-button {{item.selected ? 'is-selected' : ''}}"

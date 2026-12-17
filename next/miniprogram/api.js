@@ -27,14 +27,14 @@ function networkError(cause) {
   return Object.assign(new Error(timeout ? "请求超时，请重试" : "连接失败，请检查服务地址与网络"), { transportFailure: true });
 }
 
-function request(url, method = "GET", data) {
+function request(url, method = "GET", data, handle) {
   return new Promise((resolve, reject) => {
     const token = wx.getStorageSync("moment-token") || "";
-    wx.request({
+    const task = wx.request({
       url: app().globalData.api + "/api" + url,
       method,
       data,
-      timeout: 15000,
+      timeout: method === "POST" && /\/segments$/.test(url) ? 95000 : 15000,
       header: {
         Authorization: "Bearer " + token,
       },
@@ -44,6 +44,7 @@ function request(url, method = "GET", data) {
       },
       fail: cause => reject(networkError(cause)),
     });
+    if (handle) handle.abort = () => task?.abort?.();
   });
 }
 function report(e) {

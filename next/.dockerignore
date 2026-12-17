@@ -2,3 +2,14 @@ node_modules
 dist
 data
 .git
+.venv-sam3
+**/__pycache__
+**/*.pyc
+**/.cache
+**/weights
+**/*.safetensors
+**/*.onnx
+**/*.onnx.data*
+**/*.pt
+**/*.pth
+**/*.ckpt

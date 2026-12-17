@@ -9,6 +9,7 @@ import {
   nextTick,
 } from "vue";
 import { nextRatingSequence } from "./rating-sequence.js";
+import { sendForm, useEditorMedia } from "./editor-media.js";
 import PhotoNotes from "./PhotoNotes.vue";
 import AdminReview from "./AdminReview.vue";
 import { readCommentWindow } from "../../miniprogram/comment-pages.js";
@@ -87,8 +88,7 @@ const user = ref(null),
   stats = ref(null),
   adminRows = ref([]),
   audit = ref([]),
-  searchAdmin = ref(""),
-  uploadRequest = shallowRef(null);
+  searchAdmin = ref("");
 const authForm = ref({ username: "", password: "", nickname: "" }),
   register = ref(false),
   password = ref({ oldPassword: "", password: "" }),
@@ -144,14 +144,14 @@ let loadedCommentPage = 1;
 let feedPosition = 0;
 const categoryTags = computed(() => tags.value.map(t => t.name));
 const activeMedia = computed(() => selected.value?.media[mediaIndex.value]);
-const photoNumbers = computed(() => Object.fromEntries((selected.value?.media || []).map((m, i) => [m.id, i + 1])));
+const photoNumbers = computed(() => Object.fromEntries((selected.value?.media || []).filter(m => m.type === "image").map((m, i) => [m.id, i + 1])));
 const photoViewer = ref(null);
 const checkingCommentOrigin = shallowRef(null);
 const returnedCommentId = ref(null);
 const photoEntry = ref(null);
 const photoDraft = ref(null);
 const photoViewState = ref(null);
-const hasUnsavedPhotoNote = computed(() => Boolean(photoDraft.value?.unconfirmed || photoDraft.value?.body?.trim()));
+const hasUnsavedPhotoNote = computed(() => !!(photoDraft.value?.unconfirmed || photoDraft.value?.body?.trim()));
 function warnOnPendingPhoto(event) {
   event.preventDefault();
   event.returnValue = true;
@@ -173,7 +173,7 @@ watch([modal, editor], () => { workspaceCheck.value = null; }, { flush: "sync" }
 watch(modal, () => { photoViewer.value = null; returnedCommentId.value = null; });
 function canLeavePhoto() {
   if (!hasUnsavedPhotoNote.value) return true;
-  return confirm(photoDraft.value.unconfirmed
+  return confirm(photoDraft.value?.unconfirmed
     ? "这条照片留言可能已经发送。离开后将无法在这里重新确认，仍要离开吗？"
     : "这条照片留言还未保存，确定放弃并离开吗？");
 }
@@ -290,7 +290,7 @@ async function photoUnavailable(id) {
   if (modal.value !== "detail" || selected.value?.id !== id) return;
   concealDetail();
   photoViewer.value = null;
-  notice("照片已移除或作品不可见");
+  notice("媒体已移除或作品不可见");
   await refreshDetail(id, true);
 }
 const isWorkspace = computed(
@@ -469,16 +469,15 @@ watch(dialog, (value) => {
     dialogOpener = null;
   }
 }, { flush: "post" });
-function cancelUpload() {
-  uploadRequest.value?.abort();
-  uploadRequest.value = null;
+const { video, videoUrl, previewError, pending, upload, cancelUpload, clearPending, resumeUpload } =
+  useEditorMedia({ editor, modal, token, api, notice });
+function removeVideo() {
+  if (video.value) editor.value.media.splice(editor.value.media.indexOf(video.value), 1);
+  clearPending();
 }
-// 离开编辑器、切换草稿或身份时，立即停止这一批文件。
-watch([modal, editor, token], cancelUpload, { flush: "sync" });
 onMounted(() => window.addEventListener("keydown", escapeKey));
 onBeforeUnmount(() => {
   clearTimeout(toastTimer);
-  cancelUpload();
   authRequest.value?.abort();
   window.removeEventListener("online", retrySession);
   window.removeEventListener("popstate", followHistory);
@@ -503,10 +502,11 @@ async function api(url, options = {}) {
   const abort = () => controller.abort();
   if (options.signal?.aborted) abort();
   else options.signal?.addEventListener("abort", abort, { once: true });
-  const timeout = setTimeout(abort, form ? 60000 : 15000);
+  const timeout = setTimeout(abort, options.method === "POST" && /\/segments$/.test(url) ? 95000 : form ? 60000 : 15000);
   let r, b;
   try {
-    r = await fetch("/api" + url, {
+    const send = form ? sendForm : fetch;
+    r = await send("/api" + url, {
       ...options,
       signal: controller.signal,
       headers: {
@@ -823,32 +823,8 @@ async function publish(p) {
   open("editor");
   window.scrollTo({ top: 0, behavior: "instant" });
 }
-async function upload(e) {
-  if (uploadRequest.value || !token.value || modal.value !== "editor") return;
-  const files = Array.from(e.dataTransfer?.files ?? e.target.files);
-  if (!e.dataTransfer) e.target.value = "";
-  const draft = editor.value;
-  const request = new AbortController();
-  uploadRequest.value = request;
-  try {
-    for (const file of files) {
-      if (draft.media.length >= 9) throw Error("最多 9 个媒体文件");
-      const data = new FormData();
-      data.append("file", file);
-      const media = await api("/media", { method: "POST", body: data, signal: request.signal });
-      if (request.signal.aborted) return;
-      draft.media.push(media);
-    }
-  } catch (e) {
-    if (!request.signal.aborted) {
-      error.value = e.message;
-      notice(e.message);
-    }
-  } finally {
-    if (uploadRequest.value === request) uploadRequest.value = null;
-  }
-}
 async function save() {
+  if (pending.value) return notice("请先完成或移除当前上传");
   await action(async () => {
     const f = editor.value;
     const key = draftKey();
@@ -895,22 +871,30 @@ async function save() {
     await loadFilterOptions();
   });
 }
-async function detail(p) {
+async function detail(p, memory = null) {
+  if (memory && comment.value.trim() && !confirm("当前评论尚未发送，确定放弃并查看另一张照片吗？")) return;
   await action(async () => {
     const source = feedRevision;
     const session = token.value;
-    const current = () => source === feedRevision && session === token.value && !modal.value && !dialog.value;
+    const viewer = photoViewer.value;
+    const current = () => source === feedRevision && session === token.value && !dialog.value &&
+      (memory ? modal.value === "detail" && viewer === photoViewer.value && !photoDraft.value && !workspaceCheck.value : !modal.value);
     let post;
     try {
       post = await api("/posts/" + p.id);
     } catch (error) {
       if (!current()) return;
-      if (error.status === 404) await closeUnavailableDetail(p.id);
+      if (error.status === 404 && !memory) await closeUnavailableDetail(p.id);
       throw error;
     }
     if (!current()) return;
     detailRevision++;
-    feedPosition = window.scrollY;
+    if (!memory) feedPosition = window.scrollY;
+    else {
+      if (!post.media.some(m => m.id === memory.mediaId)) return notice("这张照片已不可查看");
+      photoViewer.value = null;
+      returnedCommentId.value = null;
+    }
     selected.value = post;
     score.value = post.myScore || 0;
     hoverScore.value = 0;
@@ -923,6 +907,10 @@ async function detail(p) {
     comment.value = "";
     open("detail");
     await nextTick();
+    if (memory && selected.value?.id === post.id && modal.value === "detail") {
+      openPhotoNotes(memory.mediaId);
+      if (photoViewer.value) photoViewer.value.noteId = memory.noteId;
+    }
     window.scrollTo({ top: 0, behavior: "instant" });
     await readComments();
   });
@@ -1259,7 +1247,7 @@ onMounted(async () => {
           <Search :size="18" /><input
             v-model="searchInput"
             aria-label="搜索片刻"
-            placeholder="搜索片刻、作者或标签…"
+            placeholder="搜索片刻、物体、作者或标签…"
           /><button aria-label="提交搜索" :disabled="invalidDateRange"><ArrowUpRight :size="17" /></button>
         </form>
         <div class="header-account" v-if="user">
@@ -1390,7 +1378,7 @@ onMounted(async () => {
               <label
                 >关键词<input
                   v-model="searchInput"
-                  placeholder="标题、文字或作者" /></label
+                  placeholder="标题、文字、物体或作者" /></label
               ><label>开始日期<input v-model="criteria.from" type="date" :aria-invalid="invalidDateRange" @change="load()" /></label
               ><label>结束日期<input v-model="criteria.to" type="date" :aria-invalid="invalidDateRange" @change="load()" /></label
               ><label
@@ -1628,41 +1616,56 @@ onMounted(async () => {
                 @dragover.prevent
                 @drop.prevent="upload"
               >
-                <div class="upload-previews">
-                  <div
-                    v-for="(m, i) in editor.media"
-                    :key="m.id"
-                    class="upload-preview"
-                  >
-                    <img
-                      v-if="m.type === 'image'"
-                      :src="mediaUrl(m)"
-                      alt="已上传图片"
-                    /><video v-else :src="mediaUrl(m)" controls /><button
-                      type="button"
-                      aria-label="移除媒体"
-                      @click="editor.media.splice(i, 1)"
-                    >
-                      <X :size="15" />
-                    </button>
+                <div v-if="video || videoUrl" class="video-preview">
+                  <video :src="videoUrl || mediaUrl(video)" controls playsinline preload="metadata"
+                    aria-label="预览视频" @error="previewError = true" @loadedmetadata="previewError = false" />
+                  <p v-if="previewError" role="alert">无法预览视频，请检查文件或改用 H.264 编码的 MP4。</p>
+                  <div class="upload-line" v-if="video">
+                    <span><Film :size="16" /> MP4 视频 · 已上传</span>
+                    <button type="button" @click="removeVideo"><Trash2 :size="15" />移除视频</button>
                   </div>
+                </div>
+                <div class="upload-previews">
+                  <template v-for="(m, i) in editor.media" :key="m.id">
+                    <div v-if="m.type === 'image'" class="upload-preview">
+                      <img :src="mediaUrl(m)" alt="已上传图片" />
+                      <button type="button" :aria-label="'移除第 ' + (i + 1) + ' 张图片'" @click="editor.media.splice(i, 1)">
+                        <X :size="15" />
+                      </button>
+                    </div>
+                  </template>
                   <button
+                    v-if="!video && !pending && editor.media.length < 9"
                     class="add-media"
                     type="button"
-                    :disabled="!!uploadRequest || editor.media.length >= 9"
                     @click="fileInput.click()"
                   >
-                    <UploadCloud :size="28" /><span>{{
-                      uploadRequest ? "正在上传…" : "添加照片 / 视频"
-                    }}</span
-                    ><small>支持拖拽上传</small>
+                    <UploadCloud :size="28" /><span>{{ editor.media.length ? "添加照片" : "添加照片 / 视频" }}</span>
+                    <small>支持拖拽上传</small>
                   </button>
+                </div>
+                <div v-if="pending" class="upload-state">
+                  <div class="upload-line">
+                    <span class="upload-file">{{ pending.files[pending.index].name }}</span>
+                    <small v-if="pending.files.length > 1">{{ pending.index + 1 }} / {{ pending.files.length }}</small>
+                    <small>{{ pending.progress }}%</small>
+                  </div>
+                  <progress :value="pending.progress" max="100" aria-label="上传进度"></progress>
+                  <div class="upload-line">
+                    <span role="status">{{ pending.message || (pending.progress < 100 ? "正在上传…" : "正在确认文件…") }}</span>
+                    <template v-if="pending.message">
+                      <button type="button" @click="resumeUpload"><RefreshCw :size="15" />重试</button>
+                      <button type="button" @click="clearPending">{{ pending.files.length - pending.index > 1 ? "移除剩余文件" : "移除" }}</button>
+                    </template>
+                    <button v-else type="button" @click="cancelUpload">取消上传</button>
+                  </div>
                 </div>
                 <input
                   ref="fileInput"
-                  class="visually-hidden"
+                  hidden
                   type="file"
-                  accept="image/jpeg,image/png,video/mp4"
+                  :accept="editor.media.length ? 'image/jpeg,image/png' : 'image/jpeg,image/png,video/mp4'"
+                  :disabled="!!video || !!pending || editor.media.length >= 9"
                   multiple
                   aria-label="选择图片或视频"
                   @change="upload"
@@ -1727,11 +1730,11 @@ onMounted(async () => {
                     v-if="!editor.id"
                     type="button"
                     class="secondary"
-                    :disabled="busy"
+                    :disabled="busy || !!pending"
                     @click="saveDraft()"
                   >
                     <Save :size="16" />存为草稿</button
-                  ><button class="primary" :disabled="busy || !!uploadRequest">
+                  ><button class="primary" :disabled="busy || !!pending">
                     <Send :size="17" />{{
                       busy ? "保存中…" : editor.id ? "保存修改" : "发布"
                     }}
@@ -1784,7 +1787,7 @@ onMounted(async () => {
               :return-to-comment="Boolean(photoViewer.originCommentId)" :checking-origin="checkingCommentOrigin === photoViewer"
               :focus-request="photoViewer.mediaId === activeMedia.id ? photoViewer : null" :user="user" :session="token"
               :version="photoNotesVersion" :request="api" :need-login="needLogin" :on-change="photoNoteChanged" @unavailable="photoUnavailable"
-              @close="closePhotoNotes" />
+              @memory="item => detail({ id: item.postId }, item)" @close="closePhotoNotes" />
             <div class="main-media" v-else-if="activeMedia">
               <button ref="photoEntry" class="open-photo-notes"
                 v-if="activeMedia.type === 'image'"
@@ -1792,7 +1795,7 @@ onMounted(async () => {
                 <img :src="mediaUrl(activeMedia)" :alt="selected.title" />
                 <span><MessageCircle :size="15" /> 照片留言{{ activeMedia.noteCount != null ? ' · ' + activeMedia.noteCount + ' 条' : '' }}</span>
               </button>
-              <video v-else :src="mediaUrl(activeMedia)" controls autoplay />
+              <video v-else :src="mediaUrl(activeMedia)" controls playsinline preload="metadata" />
               <div v-if="selected.media.length > 1" class="gallery-controls">
                 <button class="gallery-prev" aria-label="上一张图片"
                   @click="mediaIndex = (mediaIndex - 1 + selected.media.length) % selected.media.length">

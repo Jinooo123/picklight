@@ -46,6 +46,7 @@ function validateFiles(files, existing = []) {
     const type = mediaType(file);
     const size = Number(file.size);
     if (!Number.isFinite(size) || size < 0) throw new Error("无法读取文件大小");
+    if (!size) throw new Error("所选文件为空，请重新选择");
     if (type === "image" && size > IMAGE_LIMIT) throw new Error("图片不能超过 10MB");
     if (type === "video" && size > VIDEO_LIMIT) throw new Error("视频不能超过 30MB");
     return { localPath, type, size };
@@ -68,11 +69,11 @@ function parseUploadResponse(response) {
       throw new Error("上传响应异常");
     }
   }
-  if (!response || response.statusCode < 200 || response.statusCode >= 300) {
+  if (!Number.isInteger(response?.statusCode) || response.statusCode < 200 || response.statusCode >= 300) {
     throw new Error(body && body.message ? body.message : "上传失败");
   }
   const media = body && body.data;
-  if (!media || !Number.isInteger(media.id)) throw new Error("上传响应缺少媒体 ID");
+  if (!Number.isSafeInteger(media?.id) || media.id < 1) throw new Error("上传响应缺少媒体 ID");
   return media;
 }
 
@@ -163,7 +164,7 @@ class UploadQueue {
 
   retry(clientId) {
     const item = this.find(clientId);
-    if (!item || item.status !== STATUSES.FAILED) return false;
+    if (!item || ![STATUSES.FAILED, STATUSES.CANCELLED].includes(item.status)) return false;
     item.attempt += 1;
     item.status = STATUSES.PENDING;
     item.progress = 0;
@@ -260,8 +261,8 @@ class UploadQueue {
     return this.items.find((item) => item.clientId === clientId && !item.removed);
   }
 
-  changed() {
-    this.onChange(this.snapshot());
+  changed(progressOnly = false) {
+    this.onChange(this.snapshot(), progressOnly);
   }
 
   pump() {
@@ -302,9 +303,10 @@ class UploadQueue {
         if (!this.current(item, attempt)) return;
         try {
           const media = parseUploadResponse(response);
+          if (media.type !== item.type || typeof media.url !== "string" || !media.url.startsWith("/uploads/"))
+            throw new Error("上传结果与所选文件不符，请重新选择");
           item.id = media.id;
-          item.type = media.type || item.type;
-          item.url = media.url || "";
+          item.url = media.url;
           item.progress = 100;
           settle(STATUSES.UPLOADED);
         } catch (error) {
@@ -324,8 +326,10 @@ class UploadQueue {
       if (task && typeof task.onProgressUpdate === "function") {
         task.onProgressUpdate((event) => {
           if (!this.current(item, attempt)) return;
-          item.progress = Math.max(0, Math.min(100, Number(event.progress) || 0));
-          this.changed();
+          const progress = Math.max(0, Math.min(100, Number(event.progress) || 0));
+          if (item.progress === progress) return;
+          item.progress = progress;
+          this.changed(true);
         });
       }
     } catch (error) {

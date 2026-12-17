@@ -23,29 +23,30 @@
     <textarea value="{{body}}" data-key="body" bindinput="input" maxlength="2000" disabled="{{busy}}" placeholder="不用写得很特别，真实就很好。" />
   </view>
   <view class="media-heading">
-    <view><view class="label">图片 / 视频</view><view class="notice media-rule">JPEG、PNG 单张不超过10MB；MP4 不超过30MB。最多9张图片或单独1个视频，不能混发。</view></view>
+    <view><view class="label">图片 / 视频</view><view class="notice media-rule">最多 9 张 JPEG、PNG 图片，每张不超过 10 MB。也可单独上传 1 个 MP4 视频，最大 30 MB。</view></view>
     <view class="media-count">{{media.length}} / {{mediaLimit}}</view>
   </view>
   <view class="media-actions">
     <button class="secondary compact" bindtap="chooseImages" disabled="{{busy||!canAddImage}}">相册图片</button>
     <button class="secondary compact" bindtap="takePhoto" disabled="{{busy||!canAddImage}}">相机拍照</button>
-    <button class="secondary compact" bindtap="chooseVideo" disabled="{{busy||!canAddVideo}}">相册视频</button>
+    <button class="secondary compact" bindtap="chooseVideo" disabled="{{busy||!canAddVideo}}">选择或拍视频</button>
   </view>
 
   <view class="media-list" wx:if="{{media.length}}">
-    <view class="media-item status-{{item.status}}" wx:for="{{media}}" wx:key="clientId">
-      <view class="media-preview-wrap">
+    <view class="media-item media-{{item.type}} status-{{item.status}}" wx:for="{{media}}" wx:key="clientId">
+      <view class="media-preview-wrap" wx:if="{{item.previewUrl}}">
         <image wx:if="{{item.type === 'image'}}" class="media-preview" src="{{item.previewUrl}}" mode="aspectFill" bindtap="previewImage" data-url="{{item.previewUrl}}"/>
-        <video wx:else class="media-preview" src="{{item.previewUrl}}" controls show-center-play-btn/>
-        <view class="order-badge">{{item.position}}</view>
-        <view class="video-badge" wx:if="{{item.type === 'video'}}">MP4 视频</view>
+        <video wx:else class="media-preview" src="{{item.previewUrl}}" data-src="{{item.previewUrl}}"
+          object-fit="contain" controls show-center-play-btn binderror="videoError"/>
+        <view class="order-badge" wx:if="{{item.type === 'image'}}">{{item.position}}</view>
       </view>
       <view class="media-info">
-        <view class="media-state-row"><text class="state-text">{{item.statusText}}</text><text class="progress-text">{{item.progress}}%</text></view>
+        <view class="media-state-row"><text class="state-text">{{item.type === 'video' ? 'MP4 视频 · ' : ''}}{{item.statusText}}</text><text class="progress-text">{{item.progress}}%</text></view>
         <progress percent="{{item.progress}}" stroke-width="4" activeColor="#c8491b" backgroundColor="#ece6e1"/>
         <view class="media-error" wx:if="{{item.error}}">{{item.error}}</view>
+        <view class="media-error" wx:if="{{item.type === 'video' && previewError}}">无法预览视频，请检查文件或改用 H.264 编码的 MP4。</view>
         <view class="item-actions">
-          <button wx:if="{{item.status === 'failed'}}" class="mini retry" bindtap="retryUpload" data-client-id="{{item.clientId}}">重试</button>
+          <button wx:if="{{item.status === 'failed' || item.status === 'cancelled'}}" class="mini retry" bindtap="retryUpload" data-client-id="{{item.clientId}}">重试</button>
           <button wx:if="{{item.status === 'uploading'}}" class="mini secondary" bindtap="cancelUpload" data-client-id="{{item.clientId}}">取消</button>
           <button class="mini secondary" bindtap="removeMedia" data-client-id="{{item.clientId}}">移除</button>
         </view>
