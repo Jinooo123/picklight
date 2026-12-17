@@ -86,6 +86,9 @@ class UploadQueue {
     this.uploadFile = options.uploadFile || ((request) => wx.uploadFile(request));
     this.getOrigin = options.getOrigin || (() => getApp().globalData.api);
     this.getToken = options.getToken || (() => wx.getStorageSync("moment-token") || "");
+    this.origin = this.getOrigin();
+    this.token = this.getToken();
+    this.onUnauthorized = options.onUnauthorized || (() => {});
     this.onChange = options.onChange || (() => {});
     this.items = [];
     this.sequence = 0;
@@ -250,11 +253,10 @@ class UploadQueue {
 
   dispose() {
     if (this.disposed) return;
-    const notify = this.onChange;
+    this.disposed = true;
     this.onChange = () => {};
     this.clear();
-    this.onChange = notify;
-    this.disposed = true;
+    this.token = "";
   }
 
   find(clientId) {
@@ -269,7 +271,7 @@ class UploadQueue {
     if (this.disposed) return;
     let uploading = this.items.filter((item) => !item.removed && item.status === STATUSES.UPLOADING).length;
     for (const item of this.items) {
-      if (uploading >= this.concurrency) break;
+      if (this.disposed || uploading >= this.concurrency) break;
       if (!item.removed && item.status === STATUSES.PENDING) {
         uploading += 1;
         this.start(item);
@@ -282,6 +284,8 @@ class UploadQueue {
   }
 
   start(item) {
+    // 任务在等待期间可能发生登出或切换服务。永远不向新地址发送旧会话或文件。
+    if (this.getOrigin() !== this.origin || this.getToken() !== this.token) return this.dispose();
     item.status = STATUSES.UPLOADING;
     item.progress = 0;
     item.error = "";
@@ -295,12 +299,19 @@ class UploadQueue {
       this.pump();
     };
     const request = {
-      url: String(this.getOrigin()).replace(/\/+$/, "") + "/api/media",
+      url: String(this.origin).replace(/\/+$/, "") + "/api/media",
       filePath: item.localPath,
       name: "file",
-      header: { Authorization: "Bearer " + this.getToken() },
+      header: { Authorization: "Bearer " + this.token },
       success: (response) => {
         if (!this.current(item, attempt)) return;
+        if (response?.statusCode === 401) {
+          // 先中止整个队列，避免普通失败分支继续发送下一个文件。
+          const token = this.token;
+          this.dispose();
+          if (this.getOrigin() === this.origin && this.getToken() === token) this.onUnauthorized(token);
+          return;
+        }
         try {
           const media = parseUploadResponse(response);
           if (media.type !== item.type || typeof media.url !== "string" || !media.url.startsWith("/uploads/"))

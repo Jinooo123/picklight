@@ -20,5 +20,13 @@ jobs:
           cache: npm
           cache-dependency-path: next/package-lock.json
       - run: npm ci --registry=https://registry.npmjs.org
-      - run: npm test
+      - name: 生成临时视频并运行集成测试
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          export MOMENT_MP4_FIXTURE="$RUNNER_TEMP/moment-video.mp4"
+          ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=160x96:rate=10 -t 1 -c:v libx264 -pix_fmt yuv420p -movflags faststart "$MOMENT_MP4_FIXTURE"
+          npm test
       - run: npm run build

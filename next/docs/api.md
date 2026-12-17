@@ -2,7 +2,7 @@
 
 2026-12-11 集成补充：发布与编辑的 `mediaIds` 顺序会持久化，并在列表、详情与审核预览中保留；旧数据按原媒体 ID 顺序迁移。
 
-当前 Node 服务的管理员入口：`GET /admin/users` 支持 q、status、page、pageSize；`GET /admin/posts/:id` 返回作品、有效 comments 和处理 history。`PATCH /admin/posts/:id` 接受 status 和最多500字的 reason（下架时旧客户端省略原因采用“管理员下架”）。`DELETE /admin/comments/:id` 删除指定评论并记录历史。`GET /admin/posts/:id/media/:mediaId` 提供受保护的审核原图/视频，可使用有效管理员 query token；封存和不可见胶囊仍拒绝读取。上述路径均位于 `/api` 下，普通用户无权访问。
+当前 Node 服务的管理员入口：`GET /admin/users` 支持 q、status、page、pageSize；`GET /admin/posts/:id` 返回作品、有效 comments 和处理 history。`PATCH /admin/posts/:id` 接受 status 和最多500字的 reason（下架时旧客户端省略原因采用“管理员下架”）。`DELETE /admin/comments/:id` 删除指定评论并记录历史。`GET /admin/posts/:id/media/:mediaId` 提供受保护的审核原图/视频，使用管理员认证头或单媒体短期票据；封存和不可见胶囊仍拒绝读取。上述路径均位于 `/api` 下，普通用户无权访问。
 
 前缀 `/api`。JSON成功响应 `{code:0,message:"成功",data:...}`；错误返回对应HTTP状态并使用 `{code:HTTP状态,message:"可读原因",data:null}`。认证为 `Authorization: Bearer <token>`。日期字段为UTC ISO8601，日期筛选按北京时间。ID为整数。
 
@@ -20,11 +20,13 @@
 | GET | /topics/:id | 公开。返回话题、发起人及当前公开投稿数，话题不存在返回 404 |
 | GET | /topics/:id/posts | 公开。返回 {topic,items,nextCursor}。pageSize 默认 12、最大 50，续页将 nextCursor 原样传给 before，末页游标为 null |
 | GET | /tags | 最多20个公开内容标签及数量 |
+| POST | /media/:id/ticket | 上传者申请草稿预览票据，返回 `{url,expiresAt}` |
+| POST | /admin/posts/:id/media/:mediaId/ticket | 管理员申请单文件审核票据，每次读取时仍检查登录与可见性 |
 | POST | /media | 已登录；multipart字段file；返回id,url,type |
 | GET | /posts | page默认1，pageSize默认12最大50，q、tag、topic、from、to可选，tag 可重复传入 |
 | GET | /posts/:id | 公开内容详情；不可见返回404 |
 | POST | /posts | 已登录。title(1-60字)、body(最多2000字)、tags(最多5个、每个1-16字)、topicId可空、mediaIds数组，可选 requestId 和 requestRevision。正文与媒体至少一项。 |
-| PUT | /posts/:id | 作者；与发布相同完整字段，媒体重新绑定 |
+| PUT | /posts/:id | 作者。提交完整作品和原始整数 `version`，每次更新版本加一。版本过期或缺失时返回 409，原作品和留言保持不变。 |
 | DELETE | /posts/:id | 作者；逻辑删除 |
 | PUT | /posts/:id/rating | 已登录且非作者。传 1–5 的整数 `score`，可选 `sequence` 表示确认顺序。返回当前详情及评分。 |
 | GET | /posts/:id/comments | 公开可见内容；分页 |
@@ -40,9 +42,9 @@
 
 话题投稿沿用 `POST /posts`，重试规则与普通发布相同，详见下文。编辑作品时省略 `topicId` 会保留原话题，传 `null` 可解除关联。话题作品页按创建时间和 ID 倒序排列，删除或下架作品后公开计数随之更新。
 
-使用页码的接口返回 `{items,page,pageSize,total}`。内容返回title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
+使用页码的接口返回 `{items,page,pageSize,total}`。内容返回version/title/body/tags/media、user_id、author、topic_id、status、created_at、updated_at及average/ratingCount/commentCount。创建、编辑与评分还会返回myScore。
 
-上传接受 JPEG、PNG 图片（单张最多 10 MB）和 MP4 视频（单段最多 30 MB）。同一作品最多 9 张图片或 1 段视频。普通和分片 MP4 均需能从视频轨定位到媒体数据区内的非空视频样本。只有视频轨声明、仅含音频片段或视频样本偏移越界的文件返回 HTTP 400。服务端不逐帧解码或转码。HEIC、HEIF、AVIF 照片返回 HTTP 400，用户可将照片转换为 JPEG 或 PNG 后重新上传。
+上传接受能完整解码的 JPEG、PNG 图片（单张最多 10 MB、8000 万像素）和 MP4 视频（单段最多 30 MB）。同一作品最多 9 张图片或 1 段视频。普通和分片 MP4 均需能从视频轨定位到媒体数据区内的非空视频样本。只有视频轨声明、仅含音频片段或视频样本偏移越界的文件返回 HTTP 400。服务端不逐帧解码或转码。HEIC、HEIF、AVIF 照片返回 HTTP 400，用户可将照片转换为 JPEG 或 PNG 后重新上传。
 
 发现页可用 `GET /posts?id=123&tag=摄影` 核对一张卡片是否仍满足当前筛选。正整数 `id` 与其他条件取交集，未命中返回空列表。
 
@@ -67,7 +69,8 @@
 - 候选可附带 `cutout`，为最长边 96 像素的透明 PNG 数据 URL，供双端并排选择。小图和 `preview` 对应同一轮廓，提交留言时无需回传。单点识别时，如果没有候选直接复用公开分组，服务端可把覆盖触点、与候选原掩码交并比大于 65% 的最相近公开选区作为首选，保留新轮廓供用户切换。多点纠偏和名称查找不追加该候选。
 - 新选区依据媒体 ID、掩码尺寸和原始位图生成 `regionId`。轮廓 PNG 只用于展示，超出 128 KiB 时优先采用索引色，必要时缩小预览。相似选区复用前检查全部保留点和排除点，要求 256 × 256 缩略掩码交集至少 24 格。一般要求缩略图和同尺寸原掩码的交并比分别大于 90% 和 94%。单点或名称识别时，若双方缩略图面积均至少 128 格，且原掩码交集覆盖各自面积的比例均超过 94%，两个交并比门槛分别调整为 86% 和 90%。旧数据缺少精确掩码时仅按图层精确匹配。
 - 已公开的物体组优先于本人的临时预览。如果两人同时预览同一物体，先保存的相近轮廓会使另一份不同 ID 的预览在确认时返回 422。此时客户端保留正文，按原条件重新识别并让用户确认。完全相同的选区可直接保存。
-- 客户端可中止正在识别的 HTTP 请求。服务端在连接关闭时释放该请求占用的推理进程，其他请求不会取消正在进行的任务。
+- `POST /segments` 可附带 1–100 位字母、数字、下划线或短横线组成的 `requestId`。同一账号可用 `GET /api/posts/:id/media/:mediaId/segments/:requestId` 查询排队情况，正整数为前方任务数，0 为推理中，null 为无当前任务。
+- 服务端每次处理 1 项，最多再排队 3 项。排队超过 15 秒或队列已满时返回 429。单项运行上限为 90 秒，客户端超时为 110 秒。断开连接会移除排队任务，已经运行的任务会丢弃结果并保留模型缓存。
 - 用原有评论接口提交选中项的 `regionId`、`x`、`y` 及 `mediaId`、`body`、`requestId`，无需回传图片。预览与用户、作品、照片、选区和坐标绑定，只在内存保留至多 15 分钟，最多缓存 96 项。预览失效或坐标不匹配返回 422，可重新识别或改用点选。同一 `requestId` 更改选区返回 409。已经发表的选区可直接沿用同一照片中公开留言的选区标识和坐标。
 - `GET /api/posts/:id/media/:mediaId/regions/:regionId` 返回该选区的透明 PNG。作品不可见、封存、图片移除或最后一条可见区域留言删除后返回 404。普通坐标留言的 `regionId` 为 null。
 - `GET /api/posts/:id/media/:mediaId/layers` 仅列出有可见留言且具有缩略掩码的区域。每项含 `id`、`shape` 和 `precise`。`shape` 为 256 × 256 二值缩略图，按行排列，每字节从高位开始打包后用 Base64 编码。`precise` 表示服务端是否保留了推理分辨率下的掩码。
@@ -77,7 +80,7 @@
 - 两端在新选点时自动调用 `/segments`。首次识别中断、失败或无候选时，需重试或明确选择「仅点选」才能提交。纠偏失败时保留原选区。选区在保存留言时才持久化，接话可直接复用已公开的区域和锚点。每条留言支持一个 `regionId`，提交 `regionIds` 数组返回 400，以免丢失关联。
 - `GET /api/posts/:id/media/:mediaId/notes` 对已保存物体小图的留言返回 `hasCutout: true`。`GET /api/posts/:id/media/:mediaId/regions/:regionId/cutout` 返回最长边 96 像素的透明 PNG，沿用轮廓图的可见性规则。尚未发布、没有缩略图或没有可见留言时返回 404。缩略图和轮廓图独立存储，原照片保持不变。
 - 客户端按当前照片的 `regionId` 聚合，取该物体最早公开填写的名称，无名称时按首次留言顺序编号。只看我的、搜索和排序不改变物体名称。普通位置留言在分组视图中放在最后，时间视图保留全图编号。
-- `/layers` 在 JSON 响应达到 4 KiB 且客户端优先选择 gzip 时采用 gzip 压缩。
+- `/notes` 和 `/layers` 的 JSON 达到 4 KiB 时按客户端能力使用 gzip。留言首次读取返回完整数组，刷新可传 `?after=最新留言ID`，响应为 `{items,previous}`。items 仅含新增留言，previous 含仍可见的旧留言 ID 和 hasCutout 状态，均按 ID 倒序排列。如发现已恢复且本机没有的旧记录，重新拉取完整数组。
 
 管理员逻辑删除用户后，该用户的照片标记、普通评论及评分从公开结果、互动计数与排序中移除。恢复账号后，仍有效的互动重新显示。仅禁用登录时，该用户在他人公开作品上的已有互动保留。
 
@@ -103,7 +106,9 @@
 
 动态检索中，每个 `tag` 对应一个精确标签名。多个标签取交集，重复标签算一次，空标签忽略。关键词、标签和起止日期同时生效。服务端筛选后计算 `total` 并分页。例如，`GET /api/posts?tag=校园&tag=光影&from=2026-12-01&to=2026-12-03` 返回北京时间 12 月 1 日至 3 日同时带这两个标签的动态。客户端分别对每个标签值进行 URL 编码。
 
-文件 url 相对服务端根地址；未发布的上传文件须通过query token访问；发布后无需token。客户端不得把原始文件路径作为媒体ID。视频不能与其他媒体混发。
+文件 url 相对服务端根地址。已公开的原图和 `thumbnailUrl` 无需凭据，缩略图使用 `?size=card`，图像长边最多 480 像素。私有预览和审核请求使用 Authorization 头或 10 分钟内有效的单文件票据。票据支持视频 Range 请求，退出登录、会话失效、服务重启后需重新申请。不再接受 URL 中的登录 token。客户端只提交媒体 ID。
+
+关键词 q 将百分号、下划线、感叹号按普通字符匹配。封存和受限胶囊不返回话题 ID，封存中的作品不参与关键词检索。管理员在详情或审核工作台删除评论，都会在同一事务写入审计记录。
 
 401需重新登录；403越权；404不可见/不存在；409账号重复；400校验失败；429登录注册频率过高；500服务故障。客户端不能把错误当0条数据。
 

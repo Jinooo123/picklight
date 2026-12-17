@@ -10,6 +10,8 @@ import {
 } from "vue";
 import { nextRatingSequence } from "./rating-sequence.js";
 import { sendForm, useEditorMedia } from "./editor-media.js";
+import { useEditorDraft } from "./editor-draft.js";
+import TicketMedia from "./TicketMedia.vue";
 import PhotoNotes from "./PhotoNotes.vue";
 import AdminReview from "./AdminReview.vue";
 import { readCommentWindow } from "../../miniprogram/comment-pages.js";
@@ -105,7 +107,6 @@ const mediaIndex = ref(0),
   ownerMenu = ref(false),
   hoverScore = ref(0),
   pendingScore = ref(0),
-  draftSaved = ref(""),
   fileInput = ref(null),
   sort = ref("latest");
 const pageSize = 10;
@@ -115,7 +116,8 @@ let feedRevision = 0;
 let editorOpenRevision = 0;
 let adminRevision = 0;
 let optionsRevision = 0;
-let topicIdAfterLogin = null;
+let publishAfterLogin = null;
+let snapshotMaxId;
 function emptyCriteria() {
   return { q: "", tags: [], topic: "", from: "", to: "" };
 }
@@ -152,15 +154,10 @@ const photoEntry = ref(null);
 const photoDraft = ref(null);
 const photoViewState = ref(null);
 const hasUnsavedPhotoNote = computed(() => !!(photoDraft.value?.unconfirmed || photoDraft.value?.body?.trim()));
-function warnOnPendingPhoto(event) {
+function warnOnPendingChanges(event) {
   event.preventDefault();
   event.returnValue = true;
 }
-watch(hasUnsavedPhotoNote, (unsaved, _, onCleanup) => {
-  if (!unsaved) return;
-  window.addEventListener("beforeunload", warnOnPendingPhoto);
-  onCleanup(() => window.removeEventListener("beforeunload", warnOnPendingPhoto));
-});
 watch([() => photoViewer.value?.mediaId, token, () => selected.value?.id], ([media, session, post], [previousMedia, previousSession, previousPost]) => {
   const sameAlbum = media && previousMedia && session === previousSession && post === previousPost;
   const markersVisible = Boolean(sameAlbum && photoViewState.value?.markersVisible);
@@ -248,7 +245,7 @@ async function resumePage() {
     feedLoading.value = true;
     tags.value = [];
     if (!document.hidden) {
-      void load(false);
+      void load(page.value === 1 && !modal.value);
       void loadFilterOptions();
     }
   }
@@ -258,6 +255,7 @@ async function resumePage() {
     const latest = await api("/posts/" + form.id);
     if (workspaceCheck.value !== check) return;
     if (!latest.sealed && latest.user_id === user.value?.id) {
+      if (latest.version !== form.version) conflict.value = true;
       workspaceCheck.value = null;
       return;
     }
@@ -268,6 +266,7 @@ async function resumePage() {
       return;
     }
   }
+  if (dirty.value) saveDraft();
   closePage();
   notice("这条片刻当前无法编辑");
 }
@@ -330,7 +329,7 @@ function removeCondition({ field, value }) {
 }
 function submitSearch(discover = false) {
   if (discover) {
-    if (!canLeavePhoto()) return;
+    if (!canLeaveWorkspace()) return;
     view.value = "discover";
     topicPageId.value = null;
     modal.value = "";
@@ -341,7 +340,7 @@ function submitSearch(discover = false) {
   return load();
 }
 function discoverTag(value) {
-  if (!canLeavePhoto()) return;
+  if (!canLeaveWorkspace()) return;
   modal.value = "";
   view.value = "discover";
   if (topicPageId.value) history.replaceState(history.state, "", location.pathname + location.search);
@@ -373,43 +372,13 @@ function closeUnavailableDetail(id) {
   if (modal.value === "detail") return closePage();
   return load(false, { background: true });
 }
-function draftKey() {
-  const suffix = view.value === "topic" ? "-topic-" + topicPageId.value : "";
-  return "moment-web-draft-" + user.value.id + suffix;
-}
-let sharedDraftSource = null;
-function saveDraft() {
-  const key = draftKey();
-  // 各标签页独立保存，即使正文相同，也只清理本次发布所使用的版本。
-  const draftVersion = crypto.getRandomValues(new Uint32Array(4)).join("-");
-  const snapshot = JSON.stringify({ ...editor.value, draftVersion });
-  localStorage.setItem(key, snapshot);
-  sharedDraftSource = snapshot;
-  sessionStorage.removeItem(key);
-  draftSaved.value = new Date().toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  notice("草稿已保存到本机");
-}
-function restoreDraft() {
-  sharedDraftSource = null;
-  try {
-    const key = draftKey();
-    const pending = JSON.parse(sessionStorage.getItem(key) || "null");
-    let draft;
-    if (pending) {
-      // 旧版本按标签页暂存的是表单本身，没有记录它来自哪版共享草稿。
-      draft = pending.form || pending;
-      sharedDraftSource = pending.savedDraft ?? null;
-    } else {
-      sharedDraftSource = localStorage.getItem(key);
-      draft = JSON.parse(sharedDraftSource);
-    }
-    if (draft && !draft.id) editor.value = draft;
-  } catch {
-    /* 旧草稿无效时使用空表单 */
-  }
+function draftKey(id = null) {
+  // 浏览器已按服务来源隔离存储。同地址重建数据库后，数字 ID 和账号名仍可能被复用。
+  // 旧版只有数字 ID 的草稿无法核实归属，原样保留，不自动读入新账号。
+  const { id: userId, username, createdAt } = user.value;
+  const account = ["moment-web-draft-v2", userId, username, encodeURIComponent(createdAt)].join("-");
+  if (id) return account + "-edit-" + id;
+  return account + (view.value === "topic" ? "-topic-" + topicPageId.value : "");
 }
 function newPostForm() {
   return {
@@ -425,12 +394,8 @@ function newPostForm() {
 }
 function discardSubmission() {
   if (!confirm("放弃当前表单里的文字和附件，另写一条？如果上次投稿已发布，原作品会保留。")) return;
-  const key = draftKey();
-  sessionStorage.removeItem(key);
-  if (sharedDraftSource && localStorage.getItem(key) === sharedDraftSource) localStorage.removeItem(key);
-  sharedDraftSource = null;
-  editor.value = newPostForm();
-  draftSaved.value = "";
+  clearDraft();
+  switchDraft();
   error.value = "";
 }
 function trapFocus(e) {
@@ -471,6 +436,24 @@ watch(dialog, (value) => {
 }, { flush: "post" });
 const { video, videoUrl, previewError, pending, upload, cancelUpload, clearPending, resumeUpload } =
   useEditorMedia({ editor, modal, token, api, notice });
+const {
+  startEditor, saveDraft, draftStatus, canLeaveEditor, dirty, prepareSubmission, clearDraft, conflict, resolveConflict,
+  drafts, draftsOpen, currentKey, switchDraft, removeDraft, tabOnly,
+} = useEditorDraft({ editor, modal, pending, notice, newPostForm });
+const submitting = ref(false);
+function canLeaveWorkspace() {
+  if (submitting.value && modal.value === "editor") {
+    notice("正在保存，请稍候");
+    return false;
+  }
+  return canLeavePhoto() && canLeaveEditor();
+}
+watch(() => hasUnsavedPhotoNote.value || dirty.value || !!pending.value ||
+  (modal.value === "editor" && (tabOnly.value || submitting.value)), (unsaved, _, onCleanup) => {
+  if (!unsaved) return;
+  window.addEventListener("beforeunload", warnOnPendingChanges);
+  onCleanup(() => window.removeEventListener("beforeunload", warnOnPendingChanges));
+});
 function removeVideo() {
   if (video.value) editor.value.media.splice(editor.value.media.indexOf(video.value), 1);
   clearPending();
@@ -502,7 +485,7 @@ async function api(url, options = {}) {
   const abort = () => controller.abort();
   if (options.signal?.aborted) abort();
   else options.signal?.addEventListener("abort", abort, { once: true });
-  const timeout = setTimeout(abort, options.method === "POST" && /\/segments$/.test(url) ? 95000 : form ? 60000 : 15000);
+  const timeout = setTimeout(abort, options.method === "POST" && /\/segments$/.test(url) ? 110000 : form ? 60000 : 15000);
   let r, b;
   try {
     const send = form ? sendForm : fetch;
@@ -539,7 +522,8 @@ async function api(url, options = {}) {
 }
 function forgetSession(previousToken) {
   if (previousToken !== token.value) return;
-  topicIdAfterLogin = null;
+  publishAfterLogin = null;
+  if (dirty.value) saveDraft();
   token.value = "";
   user.value = null;
   clearCredentialForms();
@@ -590,7 +574,7 @@ function open(name) {
   } else modal.value = name;
 }
 function closeDialog() {
-  topicIdAfterLogin = null;
+  publishAfterLogin = null;
   if (dialog.value === "auth" || dialog.value === "password") clearCredentialForms();
   pendingScore.value = 0;
   authRequest.value?.abort();
@@ -643,7 +627,10 @@ async function needLogin() {
 }
 async function load(reset = true, { background = false } = {}) {
   const revision = ++feedRevision;
-  if (reset) page.value = 1;
+  if (reset) {
+    page.value = 1;
+    snapshotMaxId = undefined;
+  }
   if (invalidDateRange.value) {
     posts.value = [];
     feedTotal.value = 0;
@@ -662,10 +649,17 @@ async function load(reset = true, { background = false } = {}) {
       q, topic: view.value === "topic" ? String(topicPageId.value) : topic, from, to,
     });
     for (const tag of tags) params.append("tag", tag);
+    // 与小程序共用最新发布快照，翻页期间的新作品留到下一轮刷新。
+    const snapshot = view.value !== "mine" && sort.value === "latest";
+    if (snapshot) {
+      params.set("includeOrder", "1");
+      if (snapshotMaxId != null) params.set("snapshotMaxId", String(snapshotMaxId));
+    }
     const b = await api(
       (view.value === "mine" ? "/me/posts" : "/posts") + "?" + params,
     );
     if (revision !== feedRevision) return;
+    snapshotMaxId = snapshot ? b.snapshotMaxId : undefined;
     const lastPage = Math.max(1, Math.ceil(b.total / pageSize));
     if (page.value > lastPage) {
       page.value = lastPage;
@@ -691,7 +685,7 @@ async function followHistory(event) {
   const next = window.navigation?.currentEntry?.index ?? event.state?.momentPosition ?? historyPosition + 1;
   // 取消导航后回到原记录的 popstate 不应关闭详情或再次询问。
   if (next === historyPosition) return;
-  if (!canLeavePhoto()) {
+  if (!canLeaveWorkspace()) {
     history.go(historyPosition - next);
     return;
   }
@@ -702,7 +696,7 @@ async function followHistory(event) {
   await navigate(id ? "topic" : location.hash === "#admin" ? "admin" : "discover", id, false);
 }
 async function navigate(v, topicId = null, updateUrl = true) {
-  if (updateUrl && !canLeavePhoto()) return;
+  if (updateUrl && !canLeaveWorkspace()) return;
   if (v === "mine" && !(await needLogin())) return;
   if (dialog.value) closeDialog();
   modal.value = "";
@@ -746,10 +740,10 @@ async function login() {
   token.value = session.token;
   user.value = session.user;
   localStorage.setItem("moment-token", session.token);
-  const returnTopic = topicIdAfterLogin;
+  const resumePublish = publishAfterLogin;
   closeDialog();
   notice("欢迎来到片刻");
-  if (returnTopic && view.value === "topic" && topicPageId.value === returnTopic && !modal.value) {
+  if (resumePublish && view.value === resumePublish.view && topicPageId.value === resumePublish.topic && !modal.value) {
     await publish();
   } else if (modal.value === "detail") {
     const detailReady = refreshDetail(selected.value.id, true);
@@ -762,7 +756,7 @@ async function login() {
 }
 async function logout() {
   await action(async () => {
-    if (!canLeavePhoto()) return;
+    if (!canLeaveWorkspace()) return;
     const previousToken = token.value;
     try {
       await api("/auth/logout", { method: "POST" });
@@ -774,16 +768,33 @@ async function logout() {
     await navigate("discover");
   });
 }
+function editForm(p) {
+  return {
+    id: p.id, version: p.version, title: p.title, body: p.body,
+    tags: p.tags.join("，"), topicId: p.topic_id || "",
+    media: p.media.map(({ id, type }) => ({ id, type })),
+    capsule: false, unlockLocal: "",
+  };
+}
+async function loadLatest(merge) {
+  const form = editor.value;
+  const session = token.value;
+  await action(async () => {
+    const latest = await api("/posts/" + form.id);
+    if (form !== editor.value || token.value !== session || modal.value !== "editor") return;
+    if (latest.sealed || latest.user_id !== user.value.id) throw Error("这条片刻当前无法编辑");
+    resolveConflict(editForm(latest), merge);
+  });
+}
 async function publish(p) {
-  if (!canLeavePhoto()) return;
+  if (modal.value === "editor" || !canLeaveWorkspace()) return;
   const opening = ++editorOpenRevision;
-  const fromTopic = !p && view.value === "topic" ? topicPageId.value : null;
+  const from = { view: view.value, topic: topicPageId.value };
   if (!(await needLogin())) {
-    if (fromTopic && topicPageId.value === fromTopic && dialog.value === "auth") {
-      topicIdAfterLogin = fromTopic;
-    }
+    if (!p && dialog.value === "auth") publishAfterLogin = from;
     return;
   }
+  if (opening !== editorOpenRevision) return;
   if (p) {
     const item = p;
     const source = modal.value;
@@ -807,27 +818,17 @@ async function publish(p) {
       return notice("胶囊开启后可编辑");
     }
   }
-  editor.value = p
-    ? {
-        ...p,
-        tags: p.tags.join("，"),
-        topicId: p.topic_id || "",
-        media: [...p.media],
-        capsule: false,
-        unlockLocal: "",
-      }
-    : newPostForm();
-  if (!p) restoreDraft();
+  startEditor(p ? editForm(p) : newPostForm(), draftKey(p?.id));
   if (!p && view.value === "topic") editor.value.topicId = topicPageId.value;
-  draftSaved.value = "";
   open("editor");
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 async function save() {
   if (pending.value) return notice("请先完成或移除当前上传");
+  if (conflict.value || busy.value) return;
+  submitting.value = true;
   await action(async () => {
     const f = editor.value;
-    const key = draftKey();
     const unlock = f.capsule ? new Date(f.unlockLocal) : null;
     if (unlock && !Number.isFinite(unlock.getTime())) throw Error("请选择胶囊开启时间");
     const body = {
@@ -839,7 +840,13 @@ async function save() {
       ...(unlock && { unlockAt: unlock.toISOString() }),
     };
     if (f.id) {
-      await api("/posts/" + f.id, { method: "PUT", body });
+      prepareSubmission();
+      try {
+        await api("/posts/" + f.id, { method: "PUT", body: { ...body, version: f.version } });
+      } catch (e) {
+        if (e.status === 409 && editor.value === f && modal.value === "editor") conflict.value = true;
+        throw e;
+      }
     } else {
       const signature = JSON.stringify(body);
       if (!f.createAttempt) {
@@ -848,28 +855,20 @@ async function save() {
         f.createAttempt.signature = signature;
         f.createAttempt.revision = (f.createAttempt.revision ?? 1) + 1;
       }
-      // 保留本标签页尚未确认的投稿；刷新后仍可用同一个标识重试。
-      const savedDraft = sharedDraftSource;
-      const submitted = JSON.stringify({ form: f, savedDraft });
-      try {
-        sessionStorage.setItem(key, submitted);
-      } catch {
-        // 存储空间已满时，当前表单仍可使用同一个标识重试。
-      }
+      prepareSubmission();
       await api("/posts", {
         method: "POST",
         body: { ...body, requestId: f.createAttempt.id, requestRevision: f.createAttempt.revision ?? 1 },
       });
-      if (sessionStorage.getItem(key) === submitted) sessionStorage.removeItem(key);
-      if (savedDraft && localStorage.getItem(key) === savedDraft) localStorage.removeItem(key);
     }
     if (editor.value !== f || modal.value !== "editor") return;
+    clearDraft();
     modal.value = "";
     if (!f.id && view.value === "topic") sort.value = "latest";
     await load();
     notice(f.id ? "片刻已更新" : "你的片刻已发布");
     await loadFilterOptions();
-  });
+  }).finally(() => { submitting.value = false; });
 }
 async function detail(p, memory = null) {
   if (memory && comment.value.trim() && !confirm("当前评论尚未发送，确定放弃并查看另一张照片吗？")) return;
@@ -1102,7 +1101,7 @@ async function removePost(p) {
 }
 async function changePassword() {
   await action(async () => {
-    if (!canLeavePhoto()) return;
+    if (!canLeaveWorkspace()) return;
     const previousToken = token.value;
     await api("/me/password", { method: "PUT", body: password.value });
     if (token.value !== previousToken) return;
@@ -1170,9 +1169,6 @@ function date(s) {
 }
 function openingTime(s) {
   return new Date(s).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
-}
-function mediaUrl(m) {
-  return m.url + (m.url.startsWith("/uploads/") ? "?token=" + token.value : "");
 }
 async function loadFilterOptions() {
   const revision = ++optionsRevision;
@@ -1451,12 +1447,12 @@ onMounted(async () => {
                 >
                   <img
                     v-if="p.media[0].type === 'image'"
-                    :src="mediaUrl(p.media[0])"
+                    :src="p.media[0].thumbnailUrl || p.media[0].url"
                     :alt="p.title"
                     loading="lazy"
                   /><video
                     v-else
-                    :src="mediaUrl(p.media[0])"
+                    :src="p.media[0].url"
                     preload="metadata"
                     muted
                   /><span
@@ -1593,23 +1589,43 @@ onMounted(async () => {
         <p v-if="workspaceCheck.error" class="error">{{ workspaceCheck.error }}</p>
         <p v-else>正在确认作品是否可见…</p>
         <button v-if="workspaceCheck.error" class="primary" @click="resumePage">重新检查</button>
-        <button class="secondary" @click="canLeavePhoto() && closePage()">返回列表</button>
+        <button class="secondary" @click="canLeaveWorkspace() && closePage()">返回列表</button>
       </section>
       <div v-if="modal === 'editor' && !workspaceCheck" class="editor-landscape">
         <div class="editor-layout">
           <section class="editor-card">
             <div class="editor-heading">
               <div>
-                <button class="back-link" @click="closePage()">
+                <button class="back-link" @click="canLeaveWorkspace() && closePage()">
                   <ArrowLeft :size="17" />返回
                 </button>
                 <h1>{{ editor.id ? "编辑片刻" : "发布片刻" }}</h1>
                 <p>记录此刻的生活、心情与故事，让平凡的日常也值得被珍藏。</p>
               </div>
-              <span v-if="draftSaved" class="draft-status"
-                >草稿已保存 {{ draftSaved }}</span
-              >
+              <div class="draft-tools">
+                <button v-if="!editor.id" class="subtle" :disabled="busy || !!pending"
+                  :aria-expanded="draftsOpen" @click="draftsOpen = !draftsOpen">
+                  <BookOpen :size="16" /> 本机草稿（{{ drafts.length }}）
+                </button>
+                <span v-if="draftStatus" class="draft-status" role="status">{{ draftStatus }}</span>
+              </div>
             </div>
+            <section v-if="draftsOpen && !editor.id" class="draft-library" aria-label="本机草稿箱" :inert="busy || !!pending">
+              <header>
+                <span>{{ view === 'topic' ? '当前话题的投稿草稿' : '保存在当前浏览器的草稿' }}</span>
+                <button class="subtle" @click="switchDraft()"><Plus :size="15" />写另一篇</button>
+              </header>
+              <div v-for="row in drafts" :key="row.key" class="draft-item">
+                <button :aria-pressed="row.key === currentKey" @click="switchDraft(row.key)">
+                  <span>{{ row.title }}</span>
+                  <small v-if="row.files">{{ row.files }} 个附件</small>
+                  <small v-if="row.key === currentKey">正在编辑</small>
+                </button>
+                <button class="danger" :aria-label="'删除草稿 ' + row.title" @click="removeDraft(row.key)">
+                  <Trash2 :size="15" />
+                </button>
+              </div>
+            </section>
             <form @submit.prevent="save" :inert="busy" :aria-busy="busy">
               <div
                 class="media-drop"
@@ -1617,8 +1633,9 @@ onMounted(async () => {
                 @drop.prevent="upload"
               >
                 <div v-if="video || videoUrl" class="video-preview">
-                  <video :src="videoUrl || mediaUrl(video)" controls playsinline preload="metadata"
+                  <video v-if="videoUrl" :src="videoUrl" controls playsinline preload="metadata"
                     aria-label="预览视频" @error="previewError = true" @loadedmetadata="previewError = false" />
+                  <TicketMedia v-else :api="api" :endpoint="'/media/' + video.id + '/ticket'" video label="预览视频" />
                   <p v-if="previewError" role="alert">无法预览视频，请检查文件或改用 H.264 编码的 MP4。</p>
                   <div class="upload-line" v-if="video">
                     <span><Film :size="16" /> MP4 视频 · 已上传</span>
@@ -1628,7 +1645,7 @@ onMounted(async () => {
                 <div class="upload-previews">
                   <template v-for="(m, i) in editor.media" :key="m.id">
                     <div v-if="m.type === 'image'" class="upload-preview">
-                      <img :src="mediaUrl(m)" alt="已上传图片" />
+                      <TicketMedia :api="api" :endpoint="'/media/' + m.id + '/ticket'" label="已上传图片" />
                       <button type="button" :aria-label="'移除第 ' + (i + 1) + ' 张图片'" @click="editor.media.splice(i, 1)">
                         <X :size="15" />
                       </button>
@@ -1715,7 +1732,13 @@ onMounted(async () => {
                   <input type="datetime-local" v-model="editor.unlockLocal" required />
                 </label>
               </div>
-              <p v-if="error" role="alert" class="error">{{ error }}</p>
+              <div v-if="conflict" class="edit-conflict" role="alert">
+                <p>其他设备已修改这篇作品。你的修改已保留，请先核对最新版本。</p>
+                <p v-if="error">{{ error }}</p>
+                <button type="button" class="secondary" :disabled="!!pending" @click="loadLatest(true)">合并修改并核对附件</button>
+                <button type="button" class="subtle" :disabled="!!pending" @click="loadLatest(false)">放弃本页修改，载入新版</button>
+              </div>
+              <p v-else-if="error" role="alert" class="error">{{ error }}</p>
               <button
                 v-if="editor.createAttempt && !busy"
                 type="button"
@@ -1731,10 +1754,10 @@ onMounted(async () => {
                     type="button"
                     class="secondary"
                     :disabled="busy || !!pending"
-                    @click="saveDraft()"
+                    @click="saveDraft(true)"
                   >
                     <Save :size="16" />存为草稿</button
-                  ><button class="primary" :disabled="busy || !!pending">
+                  ><button class="primary" :disabled="busy || !!pending || conflict">
                     <Send :size="17" />{{
                       busy ? "保存中…" : editor.id ? "保存修改" : "发布"
                     }}
@@ -1769,7 +1792,7 @@ onMounted(async () => {
         </div>
       </div>
       <div class="detail-page" v-if="modal === 'detail' && selected && !workspaceCheck">
-        <button class="back-link" @click="canLeavePhoto() && closePage()">
+        <button class="back-link" @click="canLeaveWorkspace() && closePage()">
           <ArrowLeft :size="19" />{{ view === "topic" ? "返回话题" : view === "mine" ? "返回我的回忆" : "返回片刻广场" }}
         </button>
         <section class="sealed-detail" v-if="selected.sealed">
@@ -1782,7 +1805,7 @@ onMounted(async () => {
         <div class="detail-layout" :class="{ 'text-detail': !selected.media.length }" v-else>
           <section v-if="selected.media.length" class="gallery-column">
             <PhotoNotes v-if="photoViewer && activeMedia?.type === 'image'" :key="activeMedia.id" v-model:draft="photoDraft" v-model:view-state="photoViewState"
-              :post-id="selected.id" :photo="activeMedia" :src="mediaUrl(activeMedia)" :title="selected.title"
+              :post-id="selected.id" :photo="activeMedia" :src="activeMedia.url" :title="selected.title"
               :photo-number="mediaIndex + 1" :photo-count="selected.media.length"
               :return-to-comment="Boolean(photoViewer.originCommentId)" :checking-origin="checkingCommentOrigin === photoViewer"
               :focus-request="photoViewer.mediaId === activeMedia.id ? photoViewer : null" :user="user" :session="token"
@@ -1792,10 +1815,10 @@ onMounted(async () => {
               <button ref="photoEntry" class="open-photo-notes"
                 v-if="activeMedia.type === 'image'"
                 aria-label="打开照片留言" :aria-description="activeMedia.noteCount != null ? activeMedia.noteCount + ' 条留言' : undefined" @click="openPhotoNotes(activeMedia.id)">
-                <img :src="mediaUrl(activeMedia)" :alt="selected.title" />
+                <img :src="activeMedia.url" :alt="selected.title" />
                 <span><MessageCircle :size="15" /> 照片留言{{ activeMedia.noteCount != null ? ' · ' + activeMedia.noteCount + ' 条' : '' }}</span>
               </button>
-              <video v-else :src="mediaUrl(activeMedia)" controls playsinline preload="metadata" />
+              <video v-else :src="activeMedia.url" controls playsinline preload="metadata" />
               <div v-if="selected.media.length > 1" class="gallery-controls">
                 <button class="gallery-prev" aria-label="上一张图片"
                   @click="mediaIndex = (mediaIndex - 1 + selected.media.length) % selected.media.length">
@@ -1820,7 +1843,7 @@ onMounted(async () => {
               >
                 <img
                   v-if="m.type === 'image'"
-                  :src="mediaUrl(m)"
+                  :src="m.url"
                   alt="缩略图"
                 /><Film v-else />
                 <span v-if="m.noteCount > 0" class="thumb-note-count" aria-hidden="true"><MessageCircle :size="12" />{{ m.noteCount }}</span>
@@ -2067,7 +2090,7 @@ onMounted(async () => {
               </p>
             </section>
           </template>
-          <AdminReview v-else-if="adminTab === 'users' || adminTab === 'posts'" :kind="adminTab" :api="api" :token="token" />
+          <AdminReview v-else-if="adminTab === 'users' || adminTab === 'posts'" :kind="adminTab" :api="api" />
           <section class="table-box" v-else>
             <h2>最近 100 次管理操作</h2>
             <div class="table-scroll">

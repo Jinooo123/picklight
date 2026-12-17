@@ -1,9 +1,10 @@
 const api = require("../../api");
 const { selectPhotoNotes, groupPhotoNotes, noteKey, regionDraft, canRepick, readCandidates, segmentError, segmentPrompt, cycleMarker,
-  readLayers, retainLayers, resolveRegion, optionalLayerData, relatedRegions, photoThreads, focusTransform, promptPoints, refinePoints } = require("../../photo-note-list");
+  readLayers, retainLayers, resolveRegion, optionalLayerData, relatedRegions, photoThreads, focusTransform, promptPoints, refinePoints,
+  followSegmentQueue, photoNotePage, readPhotoNotes } = require("../../photo-note-list");
 
 const emptyRegion = { segmenting: false, needsRegionChoice: false, segmentMessage: "", concept: "", candidateCount: 0, candidateIndex: 0, candidateTiles: [],
-  refining: -1, points: [], canUndo: false, subject: "", draftGroup: null, expired: false };
+  refining: -1, points: [], canUndo: false, subject: "", draftGroup: null, expired: false, queueAhead: 0 };
 const emptyDraft = { ...emptyRegion, draft: null, body: "", bodyLength: 0, picking: false, focusInput: false, writeState: "", writeError: "" };
 const bodyLength = value => Array.from(value.trim().normalize("NFKC")).length;
 // 系统返回会销毁页面和组件。只在小程序进程内保留已经发出、尚待确认的留言。
@@ -11,6 +12,7 @@ const pendingWrites = new Map();
 const unconfirmed = { writeState: "unconfirmed", writeError: "尚未收到保存结果，请重新确认。" };
 const emptyFilters = { query: "", mine: false, oldest: false };
 const emptyThreads = { objectCount: 0, byTime: false, folded: {} };
+const emptyPage = { notes: [], notePage: 1, notePages: 1, matchCount: 0 };
 const emptySelection = { selected: null, selectedId: 0, selectedNumber: 0, selectedPosition: 0, pointMembers: [],
   zoom: "", related: [], memories: [], canZoom: false };
 // 完整遮罩只为当前选区传给视图。缺少抠图的候选仍占原位置，便于按序号选择。
@@ -22,18 +24,11 @@ function candidateTiles(candidates) {
 }
 function noteList(all, options, objects) {
   const visible = selectPhotoNotes(all, options);
-  if (!objects.size) return visible;
   for (const note of visible) {
     if (note.regionId) note.objectLabel = objects.get(note.regionId).label;
   }
-  if (options.byTime) return visible;
-  // 只传一份正文给视图，分组标题附在组内第一条。翻页和阅读顺序跟随当前视图。
-  const notes = [];
-  for (const { notes: members, ...thread } of photoThreads(visible, all)) {
-    members[0].thread = thread;
-    notes.push(...members);
-  }
-  return notes;
+  if (!objects.size || options.byTime) return [{ key: "all", notes: visible }];
+  return photoThreads(visible, all);
 }
 function selectionIn(notes, id) {
   const index = notes.findIndex(note => note.id === id);
@@ -44,8 +39,12 @@ function selectionIn(notes, id) {
   return { selected: { ...selected, key: noteKey(selected) }, selectedId: id, selectedNumber: selected.number, selectedPosition: index + 1, pointMembers };
 }
 // 切换服务器后数字 ID 可能完全相同。已发出的草稿和异步结果只能回到原服务。
+function accountScope(userId) {
+  const user = userId ? wx.getStorageSync("moment-user") : null;
+  return [getApp().globalData.api, userId, user?.id === userId ? user?.createdAt : ""].join("/");
+}
 function viewScope({ postId, mediaId, userId }) {
-  return [getApp().globalData.api, postId, mediaId, userId].join("/");
+  return [accountScope(userId), postId, mediaId].join("/");
 }
 function writeScope(data) {
   const { postId, mediaId, userId } = data;
@@ -64,7 +63,7 @@ Component({
     role: String,
   },
   data: {
-    photos: [], index: 0, notes: [], markers: [], totalNotes: 0, markersVisible: false,
+    photos: [], index: 0, ...emptyPage, markers: [], totalNotes: 0, markersVisible: false,
     ...emptyFilters, ...emptySelection, ...emptyThreads,
     ...emptyDraft, bounds: null, loading: false, saving: false,
     error: "", imageError: false, portrait: false, quickPick: false,
@@ -137,7 +136,7 @@ Component({
         this.timeline = null;
         this.setNotes([]);
         this.layerMap = new Map();
-        this.setData({ ...emptySelection, selectedId: this.data.selectedId, photos: [], notes: [], markers: [],
+        this.setData({ ...emptySelection, selectedId: this.data.selectedId, photos: [], ...emptyPage, markers: [],
           objectCount: 0, totalNotes: 0, pulses: [], savedId: 0, bounds: null, picking: false,
           refining: -1, focusInput: false, loading: false, error: "" });
         return;
@@ -153,7 +152,8 @@ Component({
         return;
       }
       this.origin = getApp().globalData.api;
-      const reader = [this.origin, this.data.postId, this.data.userId].join("/");
+      this.account = accountScope(this.data.userId);
+      const reader = [this.account, this.data.postId].join("/");
       const markersVisible = this.reader === reader && this.data.markersVisible;
       this.reader = reader;
       this.currentView = view;
@@ -171,7 +171,7 @@ Component({
       }
       this.setData({
         regionBase: this.origin + "/api/posts/" + this.data.postId + "/media/" + this.data.mediaId + "/regions/",
-        photos, index, notes: [], markers: [], objectCount: 0, totalNotes: 0, selected: null, pointMembers: [], pulses: [], savedId: 0, bounds: null, imageError: false, loading: true, error: "",
+        photos, index, ...emptyPage, markers: [], objectCount: 0, totalNotes: 0, selected: null, pointMembers: [], pulses: [], savedId: 0, bounds: null, imageError: false, loading: true, error: "",
         ...(changedPhoto ? { ...emptyDraft, ...emptyFilters, ...emptySelection, ...emptyThreads, selectedId: this.pendingFocus, saving: false, markersVisible } : {}),
       });
       return this.readNotes();
@@ -180,7 +180,7 @@ Component({
       this.setNotes([]);
       this.layerMap = new Map();
       this.timeline = this.pointRequest = null;
-      this.setData({ ...emptySelection, notes: [], markers: [], objectCount: 0, totalNotes: 0, pulses: [], picking: false, focusInput: false, error: e.message });
+      this.setData({ ...emptySelection, ...emptyPage, markers: [], objectCount: 0, totalNotes: 0, pulses: [], picking: false, focusInput: false, error: e.message });
       if ([401, 403, 404].includes(e.statusCode)) this.triggerEvent("unavailable");
     },
     async readLayersForPhoto(base, current) {
@@ -189,7 +189,8 @@ Component({
         if (!current() || !rows) return;
         this.layerMap = readLayers(rows, this.allNotes, this.layerMap);
         // 加载期间可能切换了筛选或选中的留言。只更新依赖掩码的部分，保留当前草稿和定位。
-        const { notes, selected } = this.data;
+        const { selected } = this.data;
+        const notes = this.matches;
         this.setData({
           ...this.markerData(notes), related: relatedRegions(notes, this.layerMap, selected, this.objects),
           canZoom: this.layerMap.has(selected?.regionId),
@@ -215,7 +216,7 @@ Component({
       const base = "/posts/" + postId + "/media/" + id;
       this.setData({ loading: true, error: "" });
       try {
-        const notes = await api.request(base + "/notes");
+        const notes = await readPhotoNotes(api.request, base, this.allNotes, current);
         if (!current()) return;
         const retained = retainLayers(this.layerMap, notes);
         this.layerMap = retained.layers;
@@ -254,8 +255,8 @@ Component({
       if (result.selected?.regionId && !result.selected.subject)
         result.selected.subject = this.objects.get(result.selected.regionId)?.subject || "";
       const key = result.selected?.regionId || "points";
-      if (result.selected && this.data.folded[key]) result.folded = { ...this.data.folded, [key]: false };
-      return { ...emptySelection, ...result, related: relatedRegions(notes, this.layerMap, result.selected, this.objects),
+      const folded = result.selected && this.data.folded[key] ? { ...this.data.folded, [key]: false } : this.data.folded;
+      return { ...emptySelection, ...result, folded, related: relatedRegions(notes, this.layerMap, result.selected, this.objects),
         canZoom: !!this.layerMap?.has(result.selected?.regionId) };
     },
     toggleFocus() {
@@ -269,9 +270,10 @@ Component({
     },
     toggleThread(e) {
       const key = e.currentTarget.dataset.key;
-      const { folded, notes } = this.data;
-      if (notes.some(note => note.thread?.key === key))
-        this.setData({ folded: { ...folded, [key]: !folded[key] } });
+      const first = this.data.notes.find(note => note.thread?.key === key);
+      if (!first) return;
+      const folded = { ...this.data.folded, [key]: !this.data.folded[key] };
+      this.setData({ folded, ...this.pageRows(this.data.notePage, folded, first.id) });
     },
     cutoutFailed(e) {
       const { index, key, base } = e.currentTarget.dataset;
@@ -307,11 +309,39 @@ Component({
     },
     setNotes(notes) {
       this.allNotes = notes;
+      this.matches = [];
+      this.sections = [];
       // 物体名称和总数与当前筛选无关，切换候选或继续留言时沿用同一组信息。
       this.objects = new Map();
       for (const { regionId, label, subject, count } of photoThreads(notes)) {
         if (regionId) this.objects.set(regionId, { label, subject, count });
       }
+    },
+    pageRows(page, folded, focusId) {
+      // 全图检索、标记命中和前后跳转在逻辑层完成，仅传本页正文和组头。
+      const window = photoNotePage(this.sections, page, key => folded[key], focusId);
+      const notes = [];
+      for (const { notes: members, ...thread } of window.rows) {
+        for (const { id, number, author, user_id, body, regionId, objectLabel } of members) {
+          const row = { id, number, author, user_id, body, regionId: regionId || "", objectLabel: objectLabel || "" };
+          if (thread.key !== "all" && id === thread.firstId) row.thread = thread;
+          notes.push(row);
+        }
+      }
+      return { notes, notePage: window.page, notePages: window.pages };
+    },
+    changeNotePage(e) {
+      const page = this.data.notePage + Number(e.currentTarget.dataset.step);
+      if (!Number.isInteger(page) || page < 1 || page > this.data.notePages) return;
+      this.setData(this.pageRows(page, this.data.folded), () => {
+        if (!e.currentTarget.dataset.scroll || !this.mounted) return;
+        const query = this.createSelectorQuery();
+        query.select(".notes-heading").boundingClientRect();
+        query.selectViewport().scrollOffset();
+        query.exec(([box, view]) => {
+          if (this.mounted && box && view) wx.pageScrollTo({ scrollTop: Math.max(0, box.top + view.scrollTop), duration: 180 });
+        });
+      });
     },
     updateList(changes = {}, revealId = 0) {
       this.pointRequest = null;
@@ -323,12 +353,18 @@ Component({
         if (options.mine && focus.user_id !== userId) options.mine = false;
         if (options.query && !selectPhotoNotes(all, { query: options.query }).some(note => note.id === revealId)) options.query = "";
       }
-      const notes = noteList(all, options, this.objects);
-      this.setData({ query: options.query, mine: options.mine, oldest: options.oldest, notes, totalNotes: all.length,
+      this.sections = noteList(all, options, this.objects);
+      const notes = this.matches = this.sections.reduce((result, section) => {
+        for (const note of section.notes) result.push(note);
+        return result;
+      }, []);
+      const selection = this.selection(notes, revealId || this.data.selectedId);
+      if (options.query !== query || options.mine !== mine) selection.folded = {};
+      const page = Object.keys(changes).length ? 1 : this.data.notePage;
+      this.setData({ query: options.query, mine: options.mine, oldest: options.oldest, matchCount: notes.length, totalNotes: all.length,
         objectCount: this.objects.size, byTime: options.byTime, draftGroup: this.objects.get(this.data.draft?.regionId) || null,
         ...this.markerData(notes),
-        ...this.selection(notes, revealId || this.data.selectedId),
-        ...(options.query !== query || options.mine !== mine ? { folded: {} } : {}),
+        ...selection, ...this.pageRows(page, selection.folded, selection.selectedId),
         pulses: focus ? this.pulseAt(focus) : [] });
     },
     searchNotes(e) {
@@ -455,10 +491,11 @@ Component({
         if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
         if (preview && !this.data.quickPick) return;
         if (reading) {
-          const { notes, postId, mediaId } = this.data;
+          const { postId, mediaId } = this.data;
+          const notes = this.matches;
           const groups = groupPhotoNotes(notes, this.layerMap);
           const filtered = notes.length !== this.allNotes.length && this.allNotes.some(n => n.regionId);
-          const current = () => this.mounted && this.pointRequest === query && this.data.notes === notes && this.canPlace();
+          const current = () => this.mounted && this.pointRequest === query && this.matches === notes && this.canPlace();
           try {
             const group = await resolveRegion(groups, this.layerMap, { x, y },
               path => api.request("/posts/" + postId + "/media/" + mediaId + path), filtered);
@@ -478,7 +515,7 @@ Component({
       if (this.data.selected && !this.data.draft && !this.data.picking) this.compose(this.data.selected);
     },
     composeAtThread(e) {
-      const note = this.data.notes.find(n => n.id === Number(e.currentTarget.dataset.id));
+      const note = this.matches.find(n => n.id === Number(e.currentTarget.dataset.id));
       if (!note?.regionId || this.data.draft || this.data.picking || !this.canPlace()) return;
       this.compose(note);
       if (this.data.draft) wx.pageScrollTo({ scrollTop: 0, duration: 180 });
@@ -529,6 +566,8 @@ Component({
     abortSegment() {
       const request = this.segmentRequest;
       this.segmentRequest = null;
+      request?.progress?.stop();
+      request?.poll?.abort?.();
       request?.abort?.();
     },
     interruptSegment() {
@@ -552,10 +591,16 @@ Component({
       const current = () => this.segmentRequest === request && this.sameView(mediaId, token, userId)
         && this.data.postId === postId && !this.data.picking;
       // 初次识别只有选中轮廓或用户明确选择「仅点选」后才能保存。纠偏仍保留上次选区。
-      this.setData({ segmenting: true, needsRegionChoice: !draft.regionId, refining: -1, segmentMessage: "", writeError: "", focusInput: false });
+      this.setData({ segmenting: true, queueAhead: 0, needsRegionChoice: !draft.regionId, refining: -1, segmentMessage: "", writeError: "", focusInput: false });
+      const path = "/posts/" + postId + "/media/" + mediaId + "/segments";
+      request.poll = {};
+      request.progress = followSegmentQueue(
+        id => current() ? api.request(path + "/" + id, "GET", undefined, request.poll) : null,
+        queueAhead => { if (current()) this.setData({ queueAhead }); },
+      );
       try {
-        const result = await api.request("/posts/" + postId + "/media/" + mediaId + "/segments", "POST",
-          segmentPrompt(draft, concept, points), request);
+        const result = await api.request(path, "POST",
+          { ...segmentPrompt(draft, concept, points), requestId: request.progress.requestId }, request);
         if (!current()) return;
         const choices = readCandidates(result);
         if (choices.length) {
@@ -572,9 +617,11 @@ Component({
         if (error.statusCode === 404) this.triggerEvent("unavailable");
         else this.setData({ segmentMessage: segmentError(error, !!draft.regionId) });
       } finally {
+        request.progress.stop();
+        request.poll.abort?.();
         if (this.mounted && this.segmentRequest === request) {
           this.segmentRequest = null;
-          this.setData({ segmenting: false });
+          this.setData({ segmenting: false, queueAhead: 0 });
         }
       }
     },
@@ -638,7 +685,8 @@ Component({
     async selectNote(e) {
       if (this.data.saving || this.confirmingMove) return;
       const { marker, locate, id } = e.currentTarget.dataset;
-      const { markers, selected, bounds, notes, draft } = this.data;
+      const { markers, selected, bounds, draft } = this.data;
+      const notes = this.matches;
       const hit = marker && markers.find(item => item.key === marker);
       const group = hit && cycleMarker(markers, hit, draft ? noteKey(draft) : selected?.key, bounds);
       const target = group ? (selected?.key === group.key ? selected.id : group.id) : Number(id);
@@ -654,7 +702,7 @@ Component({
             content: "移到第 " + note.number + " 条留言的" + (note.regionId ? "区域" : "位置") + "，已输入的文字会保留。",
           });
           if (!result.confirm || !this.mounted || view !== this.currentView || draft !== this.data.draft ||
-              !this.canPlace() || !this.data.notes.some(item => item.id === target)) return;
+              !this.canPlace() || !this.matches.some(item => item.id === target)) return;
           this.compose(note);
         } catch {
           return;
@@ -667,13 +715,17 @@ Component({
     showNote(selected) {
       if (!selected || this.data.draft) return;
       this.pointRequest = null;
-      this.setData({ ...this.selection(this.data.notes, selected.id), pulses: this.pulseAt(selected), savedId: 0, picking: false, focusInput: false });
+      const selection = this.selection(this.matches, selected.id);
+      const page = this.pageRows(this.data.notePage, selection.folded, selected.id);
+      const changed = page.notePage !== this.data.notePage || selection.folded !== this.data.folded;
+      this.setData({ ...selection, ...(changed ? page : {}), pulses: this.pulseAt(selected), savedId: 0, picking: false, focusInput: false });
     },
     toggleMarkers() {
       this.setData({ markersVisible: !this.data.markersVisible, pulses: [] });
     },
     stepNote(e) {
-      const { notes, selectedPosition } = this.data;
+      const { selectedPosition } = this.data;
+      const notes = this.matches;
       if (!notes.length || this.data.picking || this.data.draft) return;
       const step = Number(e.currentTarget.dataset.step);
       const next = selectedPosition ? (selectedPosition - 1 + step + notes.length) % notes.length : (step > 0 ? 0 : notes.length - 1);
@@ -730,7 +782,7 @@ Component({
     sameView(id, session, userId) {
       const token = wx.getStorageSync("moment-token");
       // 详情切至后台会暂时清空 postId，原服务返回的保存回执仍需处理。
-      return this.mounted && this.origin === getApp().globalData.api && this.data.mediaId === id && this.data.userId === userId &&
+      return this.mounted && this.account === accountScope(userId) && this.data.mediaId === id && this.data.userId === userId &&
         (token === session || (token && userId && wx.getStorageSync("moment-user")?.id === userId));
     },
     async remove(e) {

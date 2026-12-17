@@ -255,6 +255,11 @@ def read_photo(path):
             if original.width * original.height > 40_000_000:
                 raise MediaError(large)
             image = ImageOps.exif_transpose(original)
+            if "A" in image.getbands() or "transparency" in image.info:
+                # 在缩放前展开调色板和透明色，缩略图沿用原始透明度。
+                image = image.convert("RGBA")
+                image.thumbnail((1440, 1440))
+                return image
             image.thumbnail((1440, 1440))
             return image.convert("RGB")
     except Image.DecompressionBombError as exc:
@@ -273,7 +278,12 @@ class Segmenter:
         @lru_cache(maxsize=limit)
         def encode(path, mtime_ns, size):
             image = read_photo(path)
-            return self.load_model().encode(image), image
+            # 模型只接收 RGB。先合成到中性底色，透明处隐藏的颜色不参与推理。
+            source = image
+            if image.mode == "RGBA":
+                source = Image.new("RGB", image.size, (240, 240, 240))
+                source.paste(image, mask=image.getchannel("A"))
+            return self.load_model().encode(source), image
 
         self.encode = encode
 
@@ -303,16 +313,18 @@ class Segmenter:
                 return candidates
         return []
 
-    def valid_masks(self, features, pixels, concept=None):
+    def valid_masks(self, features, pixels, concept=None, visible=None):
         for raw, score in self.model.predict(features, pixels, concept):
             mask = np.array(raw, dtype=np.uint8)
+            if visible is not None:
+                mask &= visible
             if not np.isfinite(score) or not mask.any() or mask.all():
                 continue
             if any(mask[py, px] != label for px, py, label in pixels):
                 continue
             yield clean_islands(mask, pixels), score
 
-    def refine_object(self, features, pixels, masks, index):
+    def refine_object(self, features, pixels, masks, index, visible=None):
         # 低分整体往往只识别出表带、封面等的部分纹理。在细节以外找一个内部点，
         # 复用图像特征再解码一次，不改用户锚点，也不占用手动纠偏次数。
         original = masks[index]
@@ -325,7 +337,7 @@ class Segmenter:
         _, radius, _, (x, y) = cv2.minMaxLoc(distance)
         if radius < 2:
             return None
-        for mask, score in self.valid_masks(features, [*pixels, (x, y, 1)]):
+        for mask, score in self.valid_masks(features, [*pixels, (x, y, 1)], visible=visible):
             if score < 0.5:
                 continue
             # 只接受保留原轮廓且没有大幅扩张的结果，避免把近邻物品一起圈进来。
@@ -337,7 +349,8 @@ class Segmenter:
     def candidates(self, features, image, pixels, concept, x, y):
         width, height = image.size
         accepted, scores = [], []
-        for mask, score in self.valid_masks(features, pixels, concept):
+        visible = np.asarray(image.getchannel("A")) > 0 if image.mode == "RGBA" else None
+        for mask, score in self.valid_masks(features, pixels, concept, visible):
             # Keep nested objects but skip nearly identical proposals (IoU > 0.92).
             if any(np.count_nonzero(prev ^ mask) < 0.08 * np.count_nonzero(prev | mask)
                    for prev in accepted):
@@ -349,7 +362,7 @@ class Segmenter:
             preferred = object_choice(accepted, scores, pixels[0][:2])
             if preferred:
                 if scores[preferred] < 0.5:
-                    refined = self.refine_object(features, pixels, accepted, preferred)
+                    refined = self.refine_object(features, pixels, accepted, preferred, visible)
                     if refined:
                         accepted[preferred], scores[preferred] = refined
                 accepted.insert(0, accepted.pop(preferred))

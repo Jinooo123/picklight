@@ -7,14 +7,27 @@ import { createApp } from "./app.js";
 import { loadEditorForm } from '../miniprogram/tests/load-commonjs.js';
 
 test('集成验收：话题有序发图、定位留言、后台审核与下架同步', async t => {
-  const { req, signup, db, base } = await fixture(t);
+  // 用固定候选验证智能留言和审核联动，CI 无需下载权重。
+  const segmenter = async ({ x, y }) => ({
+    candidates: [{ x, y, png: samplePng, shape: Buffer.alloc(8192, 0xff).toString("base64") }],
+  });
+  const { req, signup, db, base } = await fixture(t, { segmenter });
   const a = await signup('flowauthor'), b = await signup('flowreader'), manager = await signup('flowadmin');
   db.prepare("UPDATE users SET role='ADMIN' WHERE id=?").run(manager.user.id);
   const topic = (await req('/topics', 'POST', { title: '接力赛', description: '共同回忆' }, a.token)).data;
   const first = await uploadPng(req, a.token), second = await uploadPng(req, a.token);
   const post = (await req('/posts', 'POST', { title: '交棒', body: '终点前', tags: ['校园'], topicId: topic.id, mediaIds: [second.id, first.id] }, a.token)).data;
   assert.deepEqual(post.media.map(m => m.id), [second.id, first.id]);
-  await req(`/posts/${post.id}/comments`, 'POST', { body: '接住了', mediaId: second.id, x: 0.25, y: 0.6 }, b.token);
+  const photoPath = `/posts/${post.id}/media/${second.id}`;
+  const { candidates } = (await req(photoPath + '/segments', 'POST', { x: 0.25, y: 0.6 }, b.token)).data;
+  const { regionId, x, y } = candidates[0];
+  const comment = await req(`/posts/${post.id}/comments`, 'POST', { body: '接住了', mediaId: second.id, regionId, x, y }, b.token);
+  assert.equal(comment.status, 200);
+  assert.deepEqual((await req(photoPath + '/hits?x=0.25&y=0.6')).data, [regionId]);
+  const edit = { title: '接棒', body: '终点前', tags: [], mediaIds: [second.id, first.id], version: post.version };
+  assert.equal((await req(`/posts/${post.id}`, 'PUT', edit, a.token)).data.version, post.version + 1);
+  assert.equal((await req(`/posts/${post.id}`, 'PUT', { ...edit, mediaIds: [first.id] }, a.token)).status, 409);
+  assert.equal((await req(photoPath + '/notes')).data[0].id, comment.data.id);
   assert.equal((await req(`/admin/posts/${post.id}`, 'GET', null, b.token)).status, 403);
   let detail = (await req(`/admin/posts/${post.id}`, 'GET', null, manager.token)).data;
   assert.equal(detail.comments[0].mediaId, second.id);
@@ -26,13 +39,18 @@ test('集成验收：话题有序发图、定位留言、后台审核与下架�
   assert.equal((await fetch(base + second.url)).status, 404);
   detail = (await req(`/admin/posts/${post.id}`, 'GET', null, manager.token)).data;
   assert.equal(detail.history[0].reason, '集成验收下架');
-  assert.equal((await fetch(`${base}/api/admin/posts/${post.id}/media/${second.id}?token=${manager.token}`)).status, 200);
-  assert.equal((await fetch(`${base}/api/admin/posts/${post.id}/media/${second.id}?token=${b.token}`)).status, 403);
+  const reviewPath = `/admin/posts/${post.id}/media/${second.id}`;
+  const ticket = await req(reviewPath + '/ticket', 'POST', null, manager.token);
+  assert.equal(ticket.status, 200);
+  assert.equal((await fetch(base + ticket.data.url)).status, 200);
+  assert.equal((await req(reviewPath + '/ticket', 'POST', null, b.token)).status, 403);
+  assert.equal((await fetch(base + '/api' + reviewPath + '?token=' + manager.token)).status, 401);
   assert.equal((await req('/admin/users?status=ACTIVE&q=flowreader', 'GET', null, manager.token)).data.total, 1);
   await req(`/admin/comments/${detail.comments[0].id}`, 'DELETE', null, manager.token);
   assert.equal((await req(`/admin/posts/${post.id}`, 'GET', null, manager.token)).data.comments.length, 0);
   await req(`/admin/posts/${post.id}`, 'PATCH', { status: 'PUBLISHED' }, manager.token);
   assert.equal((await req(`/topics/${topic.id}`)).data.postCount, 1);
+  assert.deepEqual((await req(photoPath + '/layers')).data, []);
   const capsule = (await req('/posts', 'POST', { title: '封存', body: '不可提前看', tags: [], mediaIds: [], unlockAt: new Date(Date.now() + 60000).toISOString() }, a.token)).data;
   const preview = (await req(`/admin/posts/${capsule.id}`, 'GET', null, manager.token)).data;
   assert.equal(preview.sealed, true);
@@ -78,11 +96,12 @@ async function fixture(t, options = {}) {
   };
   return { req, signup, db, base };
 }
+const samplePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=";
 async function uploadPng(req, token) {
   const form = new FormData();
   form.append(
     "file",
-    new Blob([Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=", "base64")], { type: "image/png" }),
+    new Blob([Buffer.from(samplePng, "base64")], { type: "image/png" }),
     "capsule.png",
   );
   const response = await req("/media", "POST", form, token);
@@ -181,7 +200,7 @@ test("发布编辑检索分页、归属检查与敏感词拦截", async (t) => {
       await req(
         "/posts/" + p.id,
         "PUT",
-        { ...post, title: "新的记录" },
+        { ...post, version: p.version, title: "新的记录" },
         a.token,
       )
     ).status,
@@ -262,6 +281,7 @@ test("后台治理、旧会话失效、内容下架及七日统计", async (t) =
   assert.equal((await req("/me", "GET", null, a.token)).status, 401);
   assert.equal((await req("/posts/" + p.id)).status, 404);
   const s = (await req("/admin/stats", "GET", null, b.token)).data;
+  assert.deepEqual(s.tags, []);
   assert.equal(s.totalUsers, 1);
   assert.equal(s.totalPosts, 1);
   assert.ok(s.activeToday >= 1);
@@ -524,7 +544,7 @@ test("共同回忆：双账号发起、投稿、编辑、删除与下架", async
   ]);
   assert.equal(first.data.id, replay.data.id);
   const aUrl = "/posts/" + first.data.id;
-  assert.equal((await req(aUrl, "PUT", { ...post, body: "冲线啦" }, a.token)).data.topic_id, topic.id);
+  assert.equal((await req(aUrl, "PUT", { ...post, version: first.data.version, body: "冲线啦" }, a.token)).data.topic_id, topic.id);
   assert.equal((await req(aUrl, "PUT", post, b.token)).status, 403);
   assert.equal((await req(aUrl, "DELETE", null, b.token)).status, 403);
   const photo = new FormData();
@@ -533,7 +553,7 @@ test("共同回忆：双账号发起、投稿、编辑、删除与下架", async
   const imagePost = { ...message, requestId: "finish", body: "", mediaIds: [uploaded.id] };
   const image = (await req("/posts", "POST", imagePost, b.token)).data;
   assert.equal(image.body, "");
-  await req("/posts/" + image.id, "PUT", { ...imagePost, body: "终点合照" }, b.token);
+  await req("/posts/" + image.id, "PUT", { ...imagePost, version: image.version, body: "终点合照" }, b.token);
   for (const token of [a.token, b.token]) {
     const page = await works(token);
     assert.equal(page.topic.postCount, 2);
@@ -723,6 +743,8 @@ test("时光胶囊由同一服务器时刻控制，所有检索和媒体入口�
 
   const detail = await req(`/posts/${created.id}`, "GET", null, reader.token);
   assert.equal(detail.data.sealed, true);
+  assert.equal(Object.hasOwn(detail.data, "topic_id"), false);
+  assert.equal((await req("/posts?q=capsuleauthor")).data.total, 0);
   assert.equal(detail.data.title, "");
   assert.equal(detail.data.body, "");
   assert.deepEqual(detail.data.tags, []);

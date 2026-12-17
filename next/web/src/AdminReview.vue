@@ -1,6 +1,7 @@
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue';
-const props = defineProps({ kind: String, api: Function, token: String });
+import TicketMedia from './TicketMedia.vue';
+const props = defineProps({ kind: String, api: Function });
 const emit = defineEmits(['changed']);
 const rows = ref([]), total = ref(0), page = ref(1), q = ref(''), status = ref('');
 const loading = ref(false), error = ref(''), selected = ref(null), saving = ref(false), reason = ref('');
@@ -57,7 +58,6 @@ async function removeComment(comment) {
   } catch (e) { detailError.value = e.message; }
   finally { saving.value = false; }
 }
-const mediaUrl = m => '/api/admin/posts/' + selected.value.id + '/media/' + m.id + '?token=' + encodeURIComponent(props.token);
 function visibility() {
   close(); rows.value = []; ++version;
   if (!document.hidden) void load();
@@ -103,7 +103,10 @@ onBeforeUnmount(() => { ++version; ++detailVersion; document.removeEventListener
       <p v-if="selected.sealed || (selected.isCapsule && selected.status !== 'PUBLISHED')" class="notice">时光胶囊内容受保护，{{ time(selected.unlockAt) }} 开启；下架或删除不会因到期自动恢复。</p>
       <template v-else>
         <h3>{{ selected.title }}</h3><p class="review-body">{{ selected.body }}</p>
-        <div class="review-media" v-for="m in selected.media" :key="m.id"><a v-if="m.type === 'image'" :href="mediaUrl(m)" target="_blank" rel="noopener"><img :src="mediaUrl(m)" alt="审核原图" /></a><video v-else :src="mediaUrl(m)" controls /></div>
+        <div class="review-media" v-for="m in selected.media" :key="m.id">
+          <TicketMedia :api="api" :endpoint="'/admin/posts/' + selected.id + '/media/' + m.id + '/ticket'"
+            :video="m.type === 'video'" link :label="m.type === 'video' ? '审核视频' : '审核原图'" />
+        </div>
         <h3>评论（{{ selected.comments?.length || 0 }}）</h3>
         <div v-for="c in selected.comments" :key="c.id" class="review-comment"><b>{{ c.author }} · #{{ c.id }}</b><p>{{ c.body }}</p><small v-if="c.mediaId">图片 #{{ c.mediaId }} · 坐标 {{ c.x }}, {{ c.y }}</small><button class="danger" :disabled="saving" @click="removeComment(c)">删除此评论</button></div>
       </template>
@@ -122,7 +125,7 @@ onBeforeUnmount(() => { ++version; ++detailVersion; document.removeEventListener
 .review-actions button { margin:3px; } .review-pagination { display:flex; gap:12px; justify-content:flex-end; margin-top:16px; }
 .review-panel { position:fixed; inset:80px 20px 20px auto; width:min(680px,calc(100vw - 40px)); padding:28px; background:#faf8f5; color:#202431; border:1px solid #ddd; box-shadow:0 16px 60px #0007; z-index:60; overflow:auto; border-radius:16px; }
 .review-panel header { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:16px; } .review-panel h3 { margin:24px 0 12px; } .review-panel p { line-height:1.8; overflow-wrap:anywhere; } .review-body { white-space:pre-wrap; }
-.review-media img,.review-media video { display:block; max-width:100%; max-height:420px; margin:12px auto; } .review-comment,.review-history { padding:14px 0; border-bottom:1px solid #ddd; } .review-comment button { display:block; margin-top:8px; }
+.review-media :deep(img),.review-media :deep(video) { display:block; max-width:100%; max-height:420px; margin:12px auto; } .review-comment,.review-history { padding:14px 0; border-bottom:1px solid #ddd; } .review-comment button { display:block; margin-top:8px; }
 .review-controls { display:flex; flex-wrap:wrap; gap:12px; margin-top:24px; } .review-controls label { width:100%; } .review-controls textarea { display:block; width:100%; min-height:90px; padding:12px; margin-top:8px; background:white; border:1px solid #ccc; border-radius:8px; color:inherit; }
 .review-panel button { background:#eee8e2; color:#24242d; padding:8px 13px; border-radius:8px; } .review-panel .danger { color:#a52f13; } small { display:block; }
 </style>

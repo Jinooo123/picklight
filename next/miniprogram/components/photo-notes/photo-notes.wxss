@@ -164,6 +164,8 @@
 .photo-notes .mine-filter, .photo-notes .note-sort { border: 1px solid #cfd2c5; border-radius: 100rpx; padding: 0 18rpx; }
 .photo-notes .mine-filter.filter-on { border-color: #29463b; background: #29463b; color: white; }
 .photo-notes .reset-filters { margin-left: auto; color: #75432d; }
+.list-pages { display: flex; justify-content: space-between; align-items: center; gap: 12rpx; padding: 12rpx 0; font-size: 24rpx; font-variant-numeric: tabular-nums; white-space: nowrap; color: #455b50; }
+.photo-notes .list-pages .control { background: #edf0e8; color: #22483c; border-radius: 18rpx; }
 .list-state, .empty-results { margin-top: 14rpx; padding: 24rpx 0; color: #5c695e; font-size: 26rpx; }
 .note-row { align-items: flex-start; gap: 18rpx; padding: 20rpx 10rpx; border-bottom: 1px solid #e1e2d6; }
 .note-row .note-byline { justify-content: flex-start; }

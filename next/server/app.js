@@ -1,5 +1,5 @@
 import { installDemoPhotos } from "./demo-photos.js";
-import { hasVideoData } from "./mp4.js";
+import { registerMedia } from "./media.js";
 import { createRegionStore, parsePrompt, subjectTerms } from "./sam3/regions.js";
 import express from "express";
 import multer from "multer";
@@ -8,10 +8,11 @@ import {
   randomBytes,
   randomUUID,
   scryptSync,
+  scrypt,
   timingSafeEqual,
   createHash,
 } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -19,36 +20,20 @@ import { gzip } from "node:zlib";
 const compress = promisify(gzip);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicPostSQL = "p.status='PUBLISHED' AND u.status='ACTIVE'";
-const hash = (p) => {
+// 只有启动时的演示数据使用同步哈希，在线请求交给线程池。
+const derive = promisify(scrypt);
+async function hash(password) {
   const salt = randomBytes(16).toString("hex");
-  return salt + ":" + scryptSync(p, salt, 64).toString("hex");
-};
-const verify = (p, h) => {
-  const [s, v] = h.split(":");
-  return timingSafeEqual(scryptSync(p, s, 64), Buffer.from(v, "hex"));
-};
+  return salt + ":" + (await derive(password, salt, 64)).toString("hex");
+}
+async function verify(password, hash) {
+  if (typeof password !== "string" || password.length > 64) return false;
+  const [salt, value] = hash.split(":");
+  return timingSafeEqual(await derive(password, salt, 64), Buffer.from(value, "hex"));
+}
+const searchPattern = value => "%" + String(value).replace(/[!%_]/g, "!$&") + "%";
 const digest = (t) => createHash("sha256").update(t).digest("hex");
 const validRequestId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id);
-function isoMediaFormat(buffer) {
-  if (buffer.length < 16 || buffer.toString("latin1", 4, 8) !== "ftyp") return;
-  let size = buffer.readUInt32BE(0) || buffer.length;
-  let firstBrand = 8;
-  if (size === 1) {
-    if (buffer.length < 24) return;
-    size = Number(buffer.readBigUInt64BE(8));
-    firstBrand = 16;
-  }
-  if (size < firstBrand + 8 || size > buffer.length || size % 4 !== 0) return;
-  let mp4 = false;
-  for (let offset = firstBrand; offset < size; offset += 4) {
-    if (offset === firstBrand + 4) continue; // minor_version 不是兼容品牌。
-    const brand = buffer.toString("latin1", offset, offset + 4);
-    if (/^(he[iv][cmsx]|mif[12]|msf1|avif|avis|miaf)$/.test(brand))
-      return "image";
-    if (/^(mp4[12]|isom|iso[2-9]|avc1|M4V )$/.test(brand)) mp4 = true;
-  }
-  if (mp4) return "mp4";
-}
 
 export function createApp({
   directory = path.join(root, "data"),
@@ -56,6 +41,7 @@ export function createApp({
   clock = () => Date.now(),
   segmenter = null,
 } = {}) {
+  directory = path.resolve(directory);
   mkdirSync(directory, { recursive: true });
   const uploads = path.join(directory, "uploads");
   mkdirSync(uploads, { recursive: true });
@@ -88,6 +74,16 @@ export function createApp({
       db.exec("ALTER TABLE media ADD COLUMN position INTEGER NOT NULL DEFAULT 0");
       db.exec("UPDATE media SET position=(SELECT count(*) FROM media prior WHERE prior.post_id=media.post_id AND prior.id<media.id) WHERE post_id IS NOT NULL");
     }
+    const mediaFields = new Set(all("PRAGMA table_info(media)").map(col => col.name));
+    for (const field of ["detached_at", "retired_at"]) {
+      if (!mediaFields.has(field)) db.exec(`ALTER TABLE media ADD COLUMN ${field} TEXT`);
+    }
+    if (!mediaFields.has("detached_at"))
+      run("UPDATE media SET detached_at=? WHERE post_id IS NULL", now());
+    db.exec("CREATE INDEX IF NOT EXISTS media_post_position ON media(post_id,position,id)");
+    db.exec("CREATE INDEX IF NOT EXISTS media_detached ON media(detached_at) WHERE post_id IS NULL AND detached_at IS NOT NULL");
+    if (!all("PRAGMA table_info(posts)").some(column => column.name === "version"))
+      db.exec("ALTER TABLE posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
     if (!all("PRAGMA table_info(audit)").some(column => column.name === "reason"))
       db.exec("ALTER TABLE audit ADD COLUMN reason TEXT NOT NULL DEFAULT ''");
     if (!all("PRAGMA table_info(topics)").some(column => column.name === "creator_id"))
@@ -112,10 +108,10 @@ export function createApp({
   };
   const success = data => ({ code: 0, message: "成功", data });
   const ok = (res, data) => res.json(success(data));
-  // 图层掩码含有大量重复数据。保留原 JSON 协议，按客户端能力异步压缩。
-  async function sendLayers(req, res, data) {
+  // 图层和照片留言按客户端能力异步压缩。
+  async function sendCompressed(req, res, data) {
     res.vary("Accept-Encoding");
-    if (!data.length || req.acceptsEncodings("gzip", "identity") !== "gzip")
+    if (req.acceptsEncodings("gzip", "identity") !== "gzip")
       return ok(res, data);
     const json = JSON.stringify(success(data));
     res.type("json");
@@ -123,22 +119,30 @@ export function createApp({
     const encoded = await compress(json, { level: 3 });
     if (!res.destroyed) res.set("Content-Encoding", "gzip").send(encoded);
   }
-  const words = () =>
-    readFileSync(path.join(root, "server/blocked-words.txt"), "utf8")
-      .split(/\r?\n/)
-      .filter((x) => x && !x.startsWith("#"));
+  const wordFile = path.join(root, "server/blocked-words.txt");
+  let lastModified, blockedWords;
+  function words() {
+    const modified = statSync(wordFile, { bigint: true }).mtimeNs;
+    if (modified !== lastModified) {
+      blockedWords = readFileSync(wordFile, "utf8").split(/\r?\n/)
+        .filter(line => line && !line.startsWith("#")).map(word => word.normalize("NFKC").toLowerCase());
+      lastModified = modified;
+    }
+    return blockedWords;
+  }
   function text(value, max = 2000, { countCodePoints = false } = {}) {
     const raw = typeof value === "string" ? value.trim() : "";
     const v = raw.normalize("NFKC");
     const length = countCodePoints ? Array.from(v).length : raw.length;
     if (!length || length > max)
       fail(400, `请填写 1-${max} 字内容`);
-    if (words().some((w) => v.toLowerCase().includes(w.toLowerCase())))
+    const normalized = v.toLowerCase();
+    if (words().some(w => normalized.includes(w)))
       fail(400, "内容含有不适宜词语，请调整后重试");
     return v;
   }
   function credentials(b) {
-    if (!/^[a-zA-Z0-9_]{3,20}$/.test(b.username || ""))
+    if (typeof b?.username !== "string" || !/^[a-zA-Z0-9_]{3,20}$/.test(b.username))
       fail(400, "账号须为 3-20 位字母、数字或下划线");
     if (
       typeof b.password !== "string" ||
@@ -155,11 +159,11 @@ export function createApp({
     status: u.status,
     createdAt: u.created_at,
   });
-  function sessionUser(req) {
-    const token = (req.headers.authorization || "").replace(/^Bearer /, "");
+  const sessionKey = req => digest((req.headers.authorization || "").replace(/^Bearer /, ""));
+  function sessionUser(req, key = sessionKey(req)) {
     return one(
       "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
-      digest(token),
+      key,
       now(),
     );
   }
@@ -217,43 +221,50 @@ export function createApp({
     if (isSealed(post)) fail(404, "时光胶囊尚未开启");
     return post;
   }
-  function mapped(p, viewer, asOf = now()) {
-    const a = one("SELECT nickname,status FROM users WHERE id=?", p.user_id);
-    const { id, user_id, topic_id, status, created_at, updated_at, unlock_at: unlockAt } = p;
-    const sealed = isSealed(p, asOf);
-    const capsule = { unlockAt, unlock_at: unlockAt, isCapsule: Boolean(unlockAt), sealed, locked: sealed, serverTime: asOf };
-    const card = { id, user_id, topic_id, status, created_at, updated_at, author: a.nickname, ...capsule };
-    const unavailableCapsule = Boolean(unlockAt) && (status !== "PUBLISHED" || a.status !== "ACTIVE");
-    if (sealed || unavailableCapsule)
-      return { ...card, title: "", body: "", tags: [], media: [], average: 0, ratingCount: 0, commentCount: 0, myScore: 0 };
-    const r = one(
-      "SELECT coalesce(round(avg(score),1),0) average,count(*) count FROM visible_ratings WHERE post_id=?",
-      p.id,
-    );
-    return {
-      ...card,
-      title: p.title,
-      body: p.body,
-      tags: JSON.parse(p.tags),
-      media: all(
-        "SELECT id,url,type FROM media WHERE post_id=? ORDER BY position,id",
-        p.id,
-      ),
-      average: r.average,
-      ratingCount: r.count,
-      commentCount: one(
-        "SELECT count(*) n FROM visible_comments WHERE post_id=?",
-        p.id,
-      ).n,
-      myScore: viewer
-        ? one(
-            "SELECT score FROM visible_ratings WHERE post_id=? AND user_id=?",
-            p.id,
-            viewer,
-          )?.score || 0
-        : 0,
-    };
+  // 同页共用作者、评分、评论和附件查询，避免逐张卡片访问数据库。
+  function mapPage(rows, viewer, asOf = now()) {
+    if (!rows.length) return [];
+    const authors = new Map(all(
+      "SELECT id,nickname,status FROM users WHERE id IN (SELECT value FROM json_each(?))",
+      JSON.stringify([...new Set(rows.map(p => p.user_id))]),
+    ).map(author => [author.id, author]));
+    const readable = new Map();
+    const cards = rows.map(p => {
+      const { id, user_id, status, created_at, updated_at, version, unlock_at: unlockAt } = p;
+      const author = authors.get(user_id);
+      const sealed = isSealed(p, asOf);
+      const card = {
+        id, user_id, version, status, created_at, updated_at, author: author.nickname,
+        unlockAt, unlock_at: unlockAt, isCapsule: Boolean(unlockAt), sealed, locked: sealed, serverTime: asOf,
+        title: "", body: "", tags: [], media: [], average: 0, ratingCount: 0, commentCount: 0, myScore: 0,
+      };
+      if (!sealed && (!unlockAt || (status === "PUBLISHED" && author.status === "ACTIVE"))) {
+        Object.assign(card, { topic_id: p.topic_id, title: p.title, body: p.body, tags: JSON.parse(p.tags) });
+        readable.set(id, card);
+      }
+      return card;
+    });
+    if (!readable.size) return cards;
+    const ids = JSON.stringify([...readable.keys()]);
+    for (const { post_id, ...media } of all(
+      `SELECT post_id,id,url,type FROM media WHERE post_id IN (SELECT value FROM json_each(?))
+       ORDER BY post_id,position,id`, ids,
+    )) {
+      if (media.type === "image") media.thumbnailUrl = media.url + "?size=card";
+      readable.get(post_id).media.push(media);
+    }
+    for (const { post_id, ...rating } of all(
+      `SELECT post_id,round(avg(score),1) average,count(*) ratingCount,
+        max(CASE WHEN user_id=? THEN score ELSE 0 END) myScore
+       FROM visible_ratings WHERE post_id IN (SELECT value FROM json_each(?)) GROUP BY post_id`, viewer ?? null, ids,
+    )) Object.assign(readable.get(post_id), rating);
+    for (const row of all(
+      `SELECT post_id,count(*) total FROM visible_comments
+       WHERE post_id IN (SELECT value FROM json_each(?)) GROUP BY post_id`, ids,
+    )) readable.get(row.post_id).commentCount = row.total;
+    return cards;
   }
+  const mapped = (post, viewer) => mapPage([post], viewer)[0];
   const page = (req) => {
     const p = Number(req.query.page || 1),
       s = Number(req.query.pageSize || 12);
@@ -292,12 +303,14 @@ export function createApp({
     if (req.query.q) {
       const terms = subjectTerms(String(req.query.q));
       where.push(
-        `(u.nickname LIKE ? OR (${opened} AND (p.title LIKE ? OR p.body LIKE ? OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ?)
+        opened,
+        `(u.nickname LIKE ? ESCAPE '!' OR p.title LIKE ? ESCAPE '!' OR p.body LIKE ? ESCAPE '!'
+          OR EXISTS(SELECT 1 FROM json_each(p.tags) WHERE value LIKE ? ESCAPE '!')
           OR EXISTS (SELECT 1 FROM visible_comments c JOIN comment_photo_anchors a ON a.comment_id=c.id
                      JOIN media m ON m.id=a.media_id AND m.post_id=c.post_id
-                     WHERE c.post_id=p.id AND (a.subject LIKE ? OR a.subject COLLATE NOCASE IN (${terms.map(() => "?").join(",")}))))))`,
+                     WHERE c.post_id=p.id AND (a.subject LIKE ? ESCAPE '!' OR a.subject COLLATE NOCASE IN (${terms.map(() => "?").join(",")}))))`,
       );
-      params.push(...Array(5).fill("%" + req.query.q + "%"), ...terms);
+      params.push(...Array(5).fill(searchPattern(req.query.q)), ...terms);
     }
     if (req.query.tag) {
       const tags = [].concat(req.query.tag).filter(Boolean);
@@ -364,19 +377,19 @@ export function createApp({
           "SELECT p.* FROM json_each(?) positions JOIN posts p ON p.id=positions.value ORDER BY positions.key",
           JSON.stringify(pageIds),
         );
-        const result = { items: rows.map(row => mapped(row, req.user?.id, asOf)), page: p, pageSize: s,
+        const result = { items: mapPage(rows, req.user?.id, asOf), page: p, pageSize: s,
           total: ids.length, orderVersion: digest(ids.join(",")) };
         if (sort === "latest") result.snapshotMaxId = snapshotMaxId ?? ids.reduce((max, id) => Math.max(max, id), 0);
         return result;
       });
     }
     return {
-      items: all(
+      items: mapPage(all(
         "SELECT p.*" + base + " ORDER BY " + orders[sort] + " LIMIT ? OFFSET ?",
         ...params,
         s,
         (p - 1) * s,
-      ).map((x) => mapped(x, req.user?.id, asOf)),
+      ), req.user?.id, asOf),
       page: p,
       pageSize: s,
       total: one("SELECT count(*) n" + base, ...params).n,
@@ -398,9 +411,10 @@ export function createApp({
     next();
   }
   app.get("/api/health", (req, res) => ok(res, { status: "UP", name: "片刻" }));
-  app.post("/api/auth/register", limit, (req, res) => {
+  app.post("/api/auth/register", limit, async (req, res) => {
     credentials(req.body);
     const nickname = text(req.body.nickname || req.body.username, 20);
+    const encoded = await hash(req.body.password);
     if (one("SELECT id FROM users WHERE username=?", req.body.username))
       fail(409, "账号已存在");
     const id = Number(
@@ -408,16 +422,17 @@ export function createApp({
         "INSERT INTO users(username,nickname,password,created_at) VALUES(?,?,?,?)",
         req.body.username,
         nickname,
-        hash(req.body.password),
+        encoded,
         now(),
       ).lastInsertRowid,
     );
     ok(res, session(one("SELECT * FROM users WHERE id=?", id)));
   });
-  app.post("/api/auth/login", limit, (req, res) => {
+  app.post("/api/auth/login", limit, async (req, res) => {
     credentials(req.body);
     const u = one("SELECT * FROM users WHERE username=?", req.body.username);
-    if (!u || !verify(req.body.password, u.password) || u.status !== "ACTIVE")
+    if (!u || u.status !== "ACTIVE" || !(await verify(req.body.password, u.password)) ||
+        !one("SELECT 1 FROM users WHERE id=? AND password=? AND status='ACTIVE'", u.id, u.password))
       fail(401, "账号、密码错误或账号不可用");
     ok(res, session(u));
   });
@@ -429,16 +444,16 @@ export function createApp({
     ok(res, null);
   });
   app.get("/api/me", auth, (req, res) => ok(res, safe(req.user)));
-  app.put("/api/me/password", auth, (req, res) => {
-    credentials({ username: req.user.username, password: req.body.password });
-    if (!verify(req.body.oldPassword || "", req.user.password))
-      fail(400, "原密码错误");
-    run(
-      "UPDATE users SET password=? WHERE id=?",
-      hash(req.body.password),
-      req.user.id,
-    );
-    run("DELETE FROM sessions WHERE user_id=?", req.user.id);
+  app.put("/api/me/password", auth, async (req, res) => {
+    credentials({ username: req.user.username, password: req.body?.password });
+    if (!(await verify(req.body.oldPassword, req.user.password))) fail(400, "原密码错误");
+    const next = await hash(req.body.password);
+    transaction("BEGIN IMMEDIATE", () => {
+      const current = sessionUser(req);
+      if (current?.status !== "ACTIVE" || current.password !== req.user.password) fail(401, "请重新登录");
+      run("UPDATE users SET password=? WHERE id=?", next, current.id);
+      run("DELETE FROM sessions WHERE user_id=?", current.id);
+    });
     ok(res, null);
   });
   app.get("/api/me/posts", auth, (req, res) =>
@@ -483,7 +498,7 @@ export function createApp({
     }
     const rows = all(`SELECT p.* ${publicTopicPosts(asOf)} AND p.topic_id=? ${boundary}
       ORDER BY p.created_at DESC,p.id DESC LIMIT ?`, ...params, size + 1);
-    const items = rows.slice(0, size).map(row => mapped(row, undefined, asOf));
+    const items = mapPage(rows.slice(0, size), undefined, asOf);
     const last = items.at(-1);
     ok(res, { topic, items, nextCursor: rows.length > size ? last.created_at + "~" + last.id : null });
   });
@@ -492,7 +507,7 @@ export function createApp({
     ok(
       res,
       all(
-        `SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE ${publicPostSQL} AND ${openedPostSQL(asOf)} GROUP BY j.value ORDER BY count DESC LIMIT 20`,
+        `SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE ${publicPostSQL} AND ${openedPostSQL(asOf)} GROUP BY j.value ORDER BY count DESC,j.value LIMIT 20`,
       ),
     );
   });
@@ -527,67 +542,8 @@ export function createApp({
     });
     ok(res, detail);
   });
-  const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 30 * 1024 * 1024, files: 1 },
-  });
-  app.post("/api/media", auth, upload.single("file"), (req, res) => {
-    const f = req.file;
-    if (!f) fail(400, "请选择文件");
-    const b = f.buffer;
-    let ext, type;
-    if (
-      b.length > 8 &&
-      b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    ) {
-      ext = "png";
-      type = "image";
-    } else if (b[0] === 255 && b[1] === 216 && b[2] === 255) {
-      ext = "jpg";
-      type = "image";
-    } else {
-      const format = isoMediaFormat(b);
-      if (format === "image") fail(400, "暂不支持 HEIC、HEIF 或 AVIF 照片，请转为 JPEG 或 PNG 后再上传");
-      if (format !== "mp4") fail(400, "仅支持 JPEG、PNG 图片和 MP4 视频");
-      if (!hasVideoData(b)) fail(400, "视频不完整或没有画面，请重新选择可播放的 MP4 视频");
-      ext = format;
-      type = "video";
-    }
-    if (type === "image" && b.length > 10 * 1024 * 1024)
-      fail(400, "图片不能超过 10MB");
-    const name = randomBytes(16).toString("hex") + "." + ext;
-    writeFileSync(path.join(uploads, name), b);
-    const url = "/uploads/" + name;
-    const id = Number(
-      run(
-        "INSERT INTO media(user_id,url,type) VALUES(?,?,?)",
-        req.user.id,
-        url,
-        type,
-      ).lastInsertRowid,
-    );
-    ok(res, { id, url, type });
-  });
-  app.get("/uploads/:name", (req, res) => {
-    const m = one(
-      "SELECT m.*,p.status post_status,p.unlock_at,u.status user_status FROM media m LEFT JOIN posts p ON p.id=m.post_id LEFT JOIN users u ON u.id=p.user_id WHERE m.url=?",
-      "/uploads/" + req.params.name,
-    );
-    if (!m) fail(404, "文件不存在");
-    if (m.post_id) {
-      if (m.post_status !== "PUBLISHED" || m.user_status !== "ACTIVE" || isSealed(m))
-        fail(404, "文件不可见");
-    } else {
-      const t = String(req.query.token || "");
-      const s = one(
-        "SELECT user_id FROM sessions WHERE token=? AND expires_at>?",
-        digest(t),
-        now(),
-      );
-      if (s?.user_id !== m.user_id) fail(403, "无权访问此文件");
-    }
-    res.sendFile(path.join(uploads, req.params.name));
-  });
+  registerMedia(app, { directory, uploads, clockMs, auth, admin, sessionKey, sessionUser,
+    one, run, mapped, isSealed, fail, ok });
   function unlockTime(value, previous = null) {
     if (value === undefined) return previous;
     if (value === null) return null;
@@ -606,6 +562,9 @@ export function createApp({
     let id = existing?.id;
     if (existing && existing.user_id !== req.user.id) fail(403, "只能编辑自己的内容");
     if (existing && isSealed(existing)) fail(409, "时光胶囊开启后才能编辑");
+    // 编辑以作品版本为准。POST 投稿重试由 post_requests 的修订号单独保护。
+    if (existing && req.method === "PUT" && req.body?.version !== existing.version)
+      fail(409, "作品已更新或缺少版本号，请保留当前草稿并查看最新作品");
     const unlockAt = unlockTime(req.body?.unlockAt, existing?.unlock_at);
     const b = req.body ?? {},
       title = text(b.title, 60),
@@ -623,7 +582,7 @@ export function createApp({
     if (!body && !media.length) fail(400, "请添加文字或媒体");
     const files = media.map((mid) => {
       const m = one("SELECT * FROM media WHERE id=?", mid);
-      if (!m || m.user_id !== req.user.id || (m.post_id && m.post_id !== id))
+      if (!m || m.retired_at || m.user_id !== req.user.id || (m.post_id && m.post_id !== id))
         fail(403, "媒体归属错误");
       return m;
     });
@@ -635,7 +594,7 @@ export function createApp({
       fail(400, "主题不存在");
     if (id) {
       run(
-        "UPDATE posts SET title=?,body=?,tags=?,topic_id=?,unlock_at=?,updated_at=? WHERE id=?",
+        "UPDATE posts SET title=?,body=?,tags=?,topic_id=?,unlock_at=?,updated_at=?,version=version+1 WHERE id=?",
         title,
         body,
         JSON.stringify(tags),
@@ -646,8 +605,8 @@ export function createApp({
       );
       // 只解绑移除的媒体。留言以图片 ID 定位，保留的图片及其留言仍属原作品。
       run(
-        "UPDATE media SET post_id=NULL WHERE post_id=? AND id NOT IN (SELECT value FROM json_each(?))",
-        id, JSON.stringify(media),
+        "UPDATE media SET post_id=NULL,detached_at=? WHERE post_id=? AND id NOT IN (SELECT value FROM json_each(?))",
+        now(), id, JSON.stringify(media),
       );
     } else {
       const createdAt = now();
@@ -665,7 +624,7 @@ export function createApp({
         ).lastInsertRowid,
       );
     }
-    files.forEach((m, position) => run("UPDATE media SET post_id=?,position=? WHERE id=?", id, position, m.id));
+    files.forEach((m, position) => run("UPDATE media SET post_id=?,position=?,detached_at=NULL WHERE id=?", id, position, m.id));
     return id;
   }
   app.post("/api/posts", auth, (req, res) => {
@@ -792,7 +751,8 @@ export function createApp({
     res.once("close", cancel);
     try {
       // 推理不占用 SQLite 写事务。文件名只取自已验证的媒体记录。
-      result = await segmenter({ filename: path.resolve(uploads, path.basename(file.url)), ...prompt }, controller.signal);
+      result = await segmenter({ filename: path.resolve(uploads, path.basename(file.url)), ...prompt }, controller.signal,
+        { userId: req.user.id, requestId: req.body?.requestId });
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e.status === 429 || e.status === 422) throw e;
@@ -811,6 +771,7 @@ export function createApp({
     const post = readablePost(req.params.id);
     const photo = requirePhoto(req.params.id, req.params.mediaId);
     if (!/^\/uploads\/[\w.-]+\.(png|jpe?g)$/i.test(photo.url)) fail(422, "该照片暂不支持智能选区");
+    if (req.body?.requestId !== undefined && !validRequestId(req.body.requestId)) fail(400, "识别请求标识无效");
     const prompt = parsePrompt(req.body);
     const result = await infer(req, res, photo, prompt);
     if (result) ok(res, {
@@ -818,10 +779,16 @@ export function createApp({
       candidates: regions.preview(req.user.id, photo.id, result.candidates, prompt.points, post.id),
     });
   });
+  app.get("/api/posts/:id/media/:mediaId/segments/:requestId", auth, (req, res) => {
+    readablePost(req.params.id);
+    requirePhoto(req.params.id, req.params.mediaId);
+    if (!validRequestId(req.params.requestId)) fail(400, "识别请求标识无效");
+    ok(res, segmenter?.position?.(req.user.id, req.params.requestId) ?? null);
+  });
   app.get("/api/posts/:id/media/:mediaId/layers", (req, res) => {
     readablePost(req.params.id);
     const photo = requirePhoto(req.params.id, req.params.mediaId);
-    return sendLayers(req, res, regions.layers(photo.id));
+    return sendCompressed(req, res, regions.layers(photo.id));
   });
   app.get("/api/posts/:id/media/:mediaId/hits", (req, res) => {
     readablePost(req.params.id);
@@ -853,21 +820,29 @@ export function createApp({
   app.get("/api/posts/:id/media/:mediaId/regions/:regionId/cutout", (req, res) => regionImage(req, res, true));
   app.get("/api/posts/:id/media/:mediaId/notes", (req, res) => {
     const { id, mediaId } = req.params;
-    const notes = transaction("BEGIN", () => {
+    const after = req.query.after === undefined ? 0 : Number(req.query.after);
+    if (typeof (req.query.after ?? "") !== "string" || !Number.isSafeInteger(after) || after < 0)
+      fail(400, "照片留言位置无效");
+    const { items, previous } = transaction("BEGIN", () => {
       readablePost(id);
       requirePhoto(id, mediaId);
-      return all(`SELECT c.id,c.body,c.user_id,c.author,c.created_at,
-          a.media_id AS mediaId,a.x,a.y,a.region_id AS regionId,a.subject,r.cutout IS NOT NULL AS hasCutout
-        FROM visible_comments c JOIN comment_photo_anchors a ON a.comment_id=c.id
+      const source = `FROM visible_comments c JOIN comment_photo_anchors a ON a.comment_id=c.id
         LEFT JOIN photo_regions r ON r.id=a.region_id AND r.media_id=a.media_id
-        WHERE c.post_id=? AND a.media_id=? ORDER BY c.id DESC`, id, mediaId);
+        WHERE c.post_id=? AND a.media_id=?`;
+      const items = all(`SELECT c.id,c.body,c.user_id,c.author,c.created_at,
+          a.media_id AS mediaId,a.x,a.y,a.region_id AS regionId,a.subject,r.cutout IS NOT NULL AS hasCutout
+        ${source} AND c.id>? ORDER BY c.id DESC`, id, mediaId, after);
+      // 留言不可编辑。增量读取只核对旧 ID 和小图状态，删除、用户恢复也能正确同步。
+      const previous = after ? all(`SELECT c.id,r.cutout IS NOT NULL AS hasCutout
+        ${source} AND c.id<=? ORDER BY c.id DESC`, id, mediaId, after) : null;
+      return { items, previous };
     });
-    for (const note of notes) {
+    for (const note of items) {
       if (note.hasCutout) note.hasCutout = true;
       else delete note.hasCutout;
       if (note.subject) note.subjectAliases = subjectTerms(note.subject);
     }
-    ok(res, notes);
+    return sendCompressed(req, res, after ? { items, previous } : items);
   });
   app.get("/api/posts/:id/comments", (req, res) => {
     const [requestedPage, pageSize] = page(req);
@@ -946,38 +921,29 @@ export function createApp({
     if (created) event(req.user, "COMMENT_CREATE");
     ok(res, photoNoteId === null ? null : { id: photoNoteId });
   });
-  app.delete("/api/comments/:id", auth, (req, res) => {
+  function deleteComment(req, res) {
     transaction("BEGIN IMMEDIATE", () => {
       const comment = one(
-        "SELECT c.user_id,p.unlock_at FROM comments c JOIN posts p ON p.id=c.post_id WHERE c.id=?",
+        "SELECT c.id,c.user_id,c.post_id,p.unlock_at FROM comments c JOIN posts p ON p.id=c.post_id WHERE c.id=? AND c.status='ACTIVE'",
         req.params.id,
       );
       if (!comment || isSealed(comment)) fail(404, "评论不存在");
       if (comment.user_id !== req.user.id && req.user.role !== "ADMIN")
         fail(403, "无权删除评论");
-      run("UPDATE comments SET status='DELETED' WHERE id=?", req.params.id);
+      run("UPDATE comments SET status='DELETED' WHERE id=?", comment.id);
+      if (req.user.role === "ADMIN")
+        audit(req.user, "POST", comment.post_id, "DELETE_COMMENT", "删除评论 #" + comment.id);
     });
     ok(res, null);
-  });
-  // 媒体元素不能设置 Authorization；仅此受保护审核入口接受有效管理员会话。
-  app.get("/api/admin/posts/:id/media/:mediaId", (req, res, next) => {
-    if (!req.headers.authorization && typeof req.query.token === "string")
-      req.headers.authorization = "Bearer " + req.query.token;
-    next();
-  }, auth, admin, (req, res) => {
-    const post = one("SELECT * FROM posts WHERE id=?", req.params.id);
-    if (!post) fail(404, "内容不存在");
-    const media = mapped(post).media.find(item => String(item.id) === req.params.mediaId);
-    if (!media) fail(404, "媒体不可见");
-    res.sendFile(path.join(uploads, path.basename(media.url)), { acceptRanges: true, cacheControl: false });
-  });
+  }
+  app.delete("/api/comments/:id", auth, deleteComment);
   app.use("/api/admin", auth, admin);
   app.get("/api/admin/users", (req, res) => {
     const [p, s] = page(req);
-    const q = "%" + (req.query.q || "") + "%";
+    const q = searchPattern(req.query.q || "");
     const status = String(req.query.status || "");
     if (status && !["ACTIVE", "DISABLED", "DELETED"].includes(status)) fail(400, "状态错误");
-    const clause = "(username LIKE ? OR nickname LIKE ?)" + (status ? " AND status=?" : "");
+    const clause = "(username LIKE ? ESCAPE '!' OR nickname LIKE ? ESCAPE '!')" + (status ? " AND status=?" : "");
     const params = status ? [q, q, status] : [q, q];
     ok(res, {
       items: all(
@@ -1010,9 +976,11 @@ export function createApp({
     if (u.role === "ADMIN") fail(403, "不能修改管理员");
     if (!["ACTIVE", "DISABLED", "DELETED"].includes(req.body.status))
       fail(400, "状态错误");
-    run("UPDATE users SET status=? WHERE id=?", req.body.status, u.id);
-    run("DELETE FROM sessions WHERE user_id=?", u.id);
-    audit(req.user, "USER", u.id, req.body.status);
+    transaction("BEGIN IMMEDIATE", () => {
+      run("UPDATE users SET status=? WHERE id=?", req.body.status, u.id);
+      run("DELETE FROM sessions WHERE user_id=?", u.id);
+      audit(req.user, "USER", u.id, req.body.status);
+    });
     ok(res, null);
   });
   app.get("/api/admin/posts", (req, res) => ok(res, listing(req, true)));
@@ -1024,15 +992,7 @@ export function createApp({
     const history = all("SELECT a.*,u.nickname admin FROM audit a JOIN users u ON u.id=a.admin_id WHERE a.target_type='POST' AND a.target_id=? ORDER BY a.id DESC", post.id);
     ok(res, { ...result, comments: restricted ? [] : all(publicComments + " ORDER BY c.id DESC", post.id), history });
   });
-  app.delete("/api/admin/comments/:id", (req, res) => {
-    const comment = one("SELECT * FROM comments WHERE id=? AND status='ACTIVE'", req.params.id);
-    if (!comment) fail(404, "评论不存在");
-    transaction("BEGIN IMMEDIATE", () => {
-      run("UPDATE comments SET status='DELETED' WHERE id=?", comment.id);
-      audit(req.user, "POST", comment.post_id, "DELETE_COMMENT", "删除评论 #" + comment.id);
-    });
-    ok(res, null);
-  });
+  app.delete("/api/admin/comments/:id", deleteComment);
   app.patch("/api/admin/posts/:id", (req, res) => {
     if (!one("SELECT id FROM posts WHERE id=?", req.params.id))
       fail(404, "内容不存在");
@@ -1088,7 +1048,7 @@ export function createApp({
       activeToday: daily.at(-1).active,
       daily,
       tags: all(
-        `SELECT j.value name,count(*) count FROM posts p,json_each(p.tags) j WHERE p.status='PUBLISHED' AND ${openedPostSQL(asOf)} GROUP BY j.value ORDER BY count DESC LIMIT 8`,
+        `SELECT j.value name,count(*) count FROM posts p JOIN users u ON u.id=p.user_id,json_each(p.tags) j WHERE ${publicPostSQL} AND ${openedPostSQL(asOf)} GROUP BY j.value ORDER BY count DESC,j.value LIMIT 8`,
       ),
     });
   });
@@ -1116,15 +1076,17 @@ export function createApp({
       ["admin", "片刻管理员", "ADMIN"],
       ["demo", "林间来信", "USER"],
       ["river", "沿河散步", "USER"],
-    ])
+    ]) {
+      const salt = randomBytes(16).toString("hex");
       run(
         "INSERT INTO users(username,nickname,password,role,created_at) VALUES(?,?,?,?,?)",
         username,
         nickname,
-        hash(password),
+        salt + ":" + scryptSync(password, salt, 64).toString("hex"),
         role,
         now(),
       );
+    }
     const featuredTopic = run(
       "INSERT INTO topics(title,description,color) VALUES(?,?,?)",
       "收集一束光",
