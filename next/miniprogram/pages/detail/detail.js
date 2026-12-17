@@ -47,6 +47,7 @@ Page({
   },
   onLoad(o) {
     this.id = o.id;
+    if (o.memory && o.photo) this.memory = { media: Number(o.photo), note: Number(o.memory) };
     return this.load();
   },
   onUnload() {
@@ -162,8 +163,8 @@ Page({
   },
   photoUnavailable() {
     this.returnOrigin = 0;
-    this.setData({ photoId: 0, focusNoteId: 0, sourceNoteId: 0, retrySource: false, post: null });
-    a.report(new Error("这张照片已不可见"));
+    this.setData({ photoId: 0, focusNoteId: 0, sourceNoteId: 0, retrySource: false, post: null, comments: [], total: 0 });
+    a.report(new Error("该媒体已移除或作品不可见"));
     return this.load();
   },
   onResize() {
@@ -213,6 +214,10 @@ Page({
       }
       if (this.savedRating !== savedRating) Object.assign(post, this.savedRating);
       this.showPost(post);
+      if (this.memory) {
+        this.showPhoto(this.memory.media, this.memory.note, 0);
+        this.memory = null;
+      }
       if (mode !== "gallery") await this.readComments(1, version, this.data.sourceNoteId || this.returnOrigin);
     } catch (e) {
       if (this.readVersion === version && !this.handleUnavailable(e) && mode !== "gallery") this.setData({ error: e.message });

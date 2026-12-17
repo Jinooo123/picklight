@@ -14,9 +14,19 @@ CREATE VIEW IF NOT EXISTS visible_comments AS
 CREATE VIEW IF NOT EXISTS visible_ratings AS
   SELECT r.post_id,r.user_id,r.score
   FROM ratings r JOIN users u ON u.id=r.user_id WHERE u.status!='DELETED';
+CREATE TABLE IF NOT EXISTS photo_regions(
+  id TEXT PRIMARY KEY,
+  media_id INTEGER NOT NULL REFERENCES media(id),
+  shape BLOB,
+  geometry BLOB,
+  cutout BLOB,
+  overlay BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS comment_photo_anchors(
   comment_id INTEGER PRIMARY KEY REFERENCES comments(id) ON DELETE CASCADE,
   media_id INTEGER NOT NULL REFERENCES media(id),
+  region_id TEXT REFERENCES photo_regions(id),
+  subject TEXT,
   x REAL NOT NULL CHECK(x BETWEEN 0 AND 1),
   y REAL NOT NULL CHECK(y BETWEEN 0 AND 1)
 );

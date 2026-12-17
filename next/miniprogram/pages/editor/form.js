@@ -16,6 +16,7 @@ function emptyDraft() {
     topicId: null,
     topicIndex: 0,
     media: [],
+    previewError: false,
     busy: false,
     uploading: false,
     failedCount: 0, canAddImage: true, canAddVideo: true, mediaLimit: 9,
@@ -35,7 +36,7 @@ function restoreMedia(media) {
   try {
     wx.getFileSystemManager().accessSync(media.localPath);
     return { ...media, previewKey: media.localPath, url: media.localPath,
-      status: media.status === "failed" ? "failed" : "pending" };
+      status: ["failed", "cancelled"].includes(media.status) ? media.status : "pending" };
   } catch {
     return { ...media, previewKey: media.localPath, url: "", status: "missing" };
   }
@@ -63,10 +64,11 @@ module.exports = function editor(topicForm = false) {
       const session = this.draft?.token || "";
       const queue = new UploadQueue({
         getToken: () => session,
-        onChange: items => {
+        onChange: (items, progressOnly) => {
           if (!this.unloaded && this.mediaQueue === queue && session === wx.getStorageSync("moment-token")) {
             this.applyMedia(items);
-            if (!this.restoringQueue) this.persist();
+            // 草稿只记录附件和状态，不需要每次进度回调都同步写入本地存储。
+            if (!progressOnly && !this.restoringQueue) this.persist();
           }
         },
       });
@@ -106,10 +108,11 @@ module.exports = function editor(topicForm = false) {
       const media = items.map((item, index) => {
         const previewUrl = item.id ? a.media(item).url : item.status === "missing" ? "" : item.localPath;
         return { ...item, url: previewUrl, previewUrl, previewKey: item.clientId, position: index + 1,
-          statusText: STATUS_TEXT[item.status] || item.status };
+          statusText: item.status === "uploading" && item.progress === 100 ? "正在确认文件" : STATUS_TEXT[item.status] || item.status };
       });
       const types = new Set(media.map(item => item.type));
       this.setData({ media, uploading: media.some(item => ["pending", "uploading"].includes(item.status)),
+        previewError: this.data.previewError && media[0]?.previewUrl === this.data.media[0]?.previewUrl,
         failedCount: media.filter(item => item.status === "failed").length,
         canAddImage: !types.has("video") && media.length < 9, canAddVideo: !media.length,
         mediaLimit: types.has("video") ? 1 : 9 });
@@ -343,9 +346,9 @@ module.exports = function editor(topicForm = false) {
       try {
         const selection = await wx.chooseMedia({
           count: mediaType === "image" ? Math.max(1, 9 - this.data.media.length) : 1,
-          mediaType: [mediaType], sourceType: [sourceType],
+          mediaType: [mediaType], sourceType: mediaType === "video" ? ["album", "camera"] : [sourceType],
         });
-        if (!this.currentDraft(draft) || this.mediaQueue !== queue) return;
+        if (!this.currentDraft(draft) || this.mediaQueue !== queue || this.data.busy || this.data.published) return;
         queue.add(selection.tempFiles);
         this.setData({ error: "" });
       } catch (error) {
@@ -356,6 +359,9 @@ module.exports = function editor(topicForm = false) {
     },
     previewImage(e) { wx.previewImage({ current: e.currentTarget.dataset.url,
       urls: this.data.media.filter(item => item.type === "image" && item.previewUrl).map(item => item.previewUrl) }); },
+    videoError(e) {
+      if (e.currentTarget.dataset.src === this.data.media[0]?.previewUrl) this.setData({ previewError: true });
+    },
     cancelUpload(e) { if (!this.data.busy) this.ensureQueue().cancel(e.currentTarget.dataset.clientId); },
     retryUpload(e) { if (!this.data.busy) this.ensureQueue().retry(e.currentTarget.dataset.clientId); },
     retryFailed() { if (!this.data.busy) this.ensureQueue().retryFailed(); },
