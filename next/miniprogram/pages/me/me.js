@@ -33,9 +33,11 @@ Page({
       this.setData({ serviceError: "请填写服务根地址，例如 http://192.168.1.20:8088" }); return;
     }
     if (origin === getApp().globalData.api) return;
-    const answer = await wx.showModal({ title: "切换服务", content: "切换后需要重新登录。手机请填写电脑的局域网地址，并确认服务已允许局域网连接。" });
-    if (!answer.confirm) return;
-    a.clearSession(wx.getStorageSync("moment-token"));
+    const token = wx.getStorageSync("moment-token");
+    const previous = getApp().globalData.api;
+    const answer = await wx.showModal({ title: "切换服务", content: "切换后会停止当前上传并退出登录。原服务的草稿会保留，切回后用原账号登录即可查看。" });
+    if (!answer.confirm || this.hidden || previous !== getApp().globalData.api || token !== wx.getStorageSync("moment-token")) return;
+    a.clearSession(token);
     wx.setStorageSync("moment-api-origin", origin);
     getApp().globalData.api = origin;
     this.setData({ serviceError: "" });

@@ -69,7 +69,7 @@
         <view class="meta">{{item.unlockLabel}} 开启</view>
       </view>
       <block wx:else>
-        <image wx:if="{{item.media.length && item.media[0].type==='image'}}" class="cover" src="{{item.media[0].url}}" mode="aspectFill" lazy-load />
+        <image wx:if="{{item.media.length && item.media[0].type==='image'}}" class="cover" src="{{item.media[0].thumbnailUrl || item.media[0].url}}" mode="aspectFill" lazy-load />
         <video wx:elif="{{item.media.length && !feedUnverified}}" class="cover" src="{{item.media[0].url}}" controls />
         <view wx:elif="{{item.media.length}}" class="cover" />
         <view class="card-copy">

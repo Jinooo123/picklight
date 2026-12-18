@@ -25,39 +25,62 @@ function checkInstallation(env) {
   if (result?.backend !== backend || result.ready !== true) throw new Error("SAM 3 模型尚未就绪");
 }
 
+// 限制等候人数和总耗时，避免堆积到超过客户端的 110 秒超时。
+const maxWaiting = 3;
+const busy = () => Object.assign(new Error("识别队列繁忙，请稍后再试"), { status: 429 });
+
 // 单进程串行推理。使用私有管道，不向局域网开放模型端口。
 export function createSegmenter() {
   const env = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", HF_HUB_OFFLINE: "1" };
   checkInstallation(env);
   let child, pending, idle;
+  const waiting = [];
   let retryAt = 0;
   const available = () => Date.now() >= retryAt;
   function releaseWhenIdle() {
     idle = setTimeout(stop, 10 * 60_000).unref();
   }
+  function settle(job, err, data) {
+    clearTimeout(job.timer);
+    job.signal?.removeEventListener("abort", job.cancel);
+    if (err) job.reject(err);
+    else job.resolve(data);
+  }
   function finish(err, data) {
-    if (!pending) return;
-    const { timer, resolve, reject, signal } = pending;
+    // 每条命令只对应一行输出。必须先消费已取消任务的结果，才能安全派发下一项。
+    settle(pending, err, data);
     pending = null;
-    signal?.removeEventListener("abort", stop);
-    clearTimeout(timer);
-    if (err) reject(err);
-    else resolve(data);
-    if (child) releaseWhenIdle();
+    if (waiting.length) dispatch(waiting.shift());
+    else releaseWhenIdle();
   }
   function stop() {
     clearTimeout(idle);
     const processToStop = child;
     child = null;
     processToStop?.kill();
-    finish(new Error("SAM 3 推理中断"));
+    const error = new Error("SAM 3 推理中断");
+    if (pending) settle(pending, error);
+    pending = null;
+    for (const job of waiting.splice(0)) settle(job, error);
   }
   function failed(proc) {
     if (proc !== child) return;
-    // 崩溃和推理超时都需短暂冷却。主动取消和空闲回收会先清除 child。
+    // 崩溃和推理超时都需短暂冷却。空闲回收会先清除 child。
     retryAt = Date.now() + 60_000;
     console.warn("SAM 3 进程异常或超时，暂停新识别 60 秒。");
     stop();
+  }
+  function dispatch(job) {
+    clearTimeout(idle);
+    clearTimeout(job.timer);
+    pending = job;
+    try {
+      if (!child) start();
+      job.timer = setTimeout(failed, 90_000, child);
+      child.stdin.write(job.line);
+    } catch {
+      failed(child);
+    }
   }
   function start() {
     const proc = spawn(python, ["-u", worker, backend], {
@@ -85,20 +108,36 @@ export function createSegmenter() {
     start();
     releaseWhenIdle();
   }
-  function segment(command, signal) {
+  function segment(command, signal, { userId, requestId } = {}) {
     signal?.throwIfAborted();
     if (!available()) throw new Error("SAM 3 正在恢复");
-    if (pending) throw Object.assign(new Error("正在处理其他媒体，请稍后再试"), { status: 429 });
+    if (waiting.length >= maxWaiting) throw busy();
     const line = JSON.stringify(command) + "\n";
-    clearTimeout(idle);
-    if (!child) start();
     return new Promise((resolve, reject) => {
-      // 仅允许持有本次任务的连接中止推理。旧进程的迟到事件由 proc 身份检查过滤。
-      pending = { resolve, reject, signal, timer: setTimeout(failed, 90_000, child) };
-      signal?.addEventListener("abort", stop, { once: true });
-      child.stdin.write(line);
+      const job = { line, resolve, reject, signal, userId, requestId };
+      job.cancel = () => {
+        // 进行中的原生推理不可抢占。立即停止等待，保留进程、缓存和故障超时。
+        if (pending === job) return reject(signal.reason);
+        const index = waiting.indexOf(job);
+        if (index >= 0) settle(waiting.splice(index, 1)[0], signal.reason);
+      };
+      signal?.addEventListener("abort", job.cancel, { once: true });
+      if (!pending) return dispatch(job);
+      waiting.push(job);
+      job.timer = setTimeout(() => {
+        const index = waiting.indexOf(job);
+        if (index >= 0) settle(waiting.splice(index, 1)[0], busy());
+      }, 15_000);
     });
   }
+  // 任务标识仅在对应用户的排队期间有效，不向其他账号暴露进度。
+  segment.position = (userId, requestId) => {
+    if (!userId || !requestId) return null;
+    const current = job => job?.userId === userId && job.requestId === requestId && !job.signal?.aborted;
+    if (current(pending)) return 0;
+    const index = waiting.findIndex(current);
+    return index < 0 ? null : index + 1;
+  };
   segment.available = available;
   segment.close = () => {
     retryAt = Infinity;

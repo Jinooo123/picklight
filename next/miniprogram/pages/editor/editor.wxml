@@ -5,6 +5,10 @@
 <view wx:else class="page editor-page">
   <view class="eyebrow" wx:if="{{!topicForm}}">CAPTURE THE ORDINARY</view>
   <view class="heading">{{topicForm ? '添加回忆' : (id ? '编辑这个片刻' : '今天，想留下什么？')}}</view>
+  <view wx:if="{{editConflict}}" class="card" aria-live="polite">
+    <view class="label">作品已更新，或这份草稿缺少版本信息</view>
+    <view class="notice">为保护其他设备上的修改，当前草稿不能直接覆盖原作品。加载最新版后，仍可在草稿箱打开旧稿查看和复制文字。</view>
+  </view>
   <button class="secondary" bindtap="toggleBox" disabled="{{busy || uploading || published}}">本机草稿箱（{{drafts.length}}）</button>
   <view wx:if="{{boxOpen}}" class="card">
     <view wx:if="{{!drafts.length}}" class="notice">写下内容后会自动保存到当前账号。</view>
@@ -35,7 +39,7 @@
   <view class="media-list" wx:if="{{media.length}}">
     <view class="media-item media-{{item.type}} status-{{item.status}}" wx:for="{{media}}" wx:key="clientId">
       <view class="media-preview-wrap" wx:if="{{item.previewUrl}}">
-        <image wx:if="{{item.type === 'image'}}" class="media-preview" src="{{item.previewUrl}}" mode="aspectFill" bindtap="previewImage" data-url="{{item.previewUrl}}"/>
+        <image wx:if="{{item.type === 'image'}}" class="media-preview" src="{{item.previewUrl}}" mode="aspectFill" bindtap="previewImage" data-client-id="{{item.clientId}}"/>
         <video wx:else class="media-preview" src="{{item.previewUrl}}" data-src="{{item.previewUrl}}"
           object-fit="contain" controls show-center-play-btn binderror="videoError"/>
         <view class="order-badge" wx:if="{{item.type === 'image'}}">{{item.position}}</view>
@@ -44,8 +48,10 @@
         <view class="media-state-row"><text class="state-text">{{item.type === 'video' ? 'MP4 视频 · ' : ''}}{{item.statusText}}</text><text class="progress-text">{{item.progress}}%</text></view>
         <progress percent="{{item.progress}}" stroke-width="4" activeColor="#c8491b" backgroundColor="#ece6e1"/>
         <view class="media-error" wx:if="{{item.error}}">{{item.error}}</view>
+        <view class="media-error" wx:if="{{item.previewFailure}}">{{item.previewFailure}}</view>
         <view class="media-error" wx:if="{{item.type === 'video' && previewError}}">无法预览视频，请检查文件或改用 H.264 编码的 MP4。</view>
         <view class="item-actions">
+          <button wx:if="{{item.previewFailure}}" class="mini secondary" bindtap="retryPreview" data-id="{{item.id}}">重试预览</button>
           <button wx:if="{{item.status === 'failed' || item.status === 'cancelled'}}" class="mini retry" bindtap="retryUpload" data-client-id="{{item.clientId}}">重试</button>
           <button wx:if="{{item.status === 'uploading'}}" class="mini secondary" bindtap="cancelUpload" data-client-id="{{item.clientId}}">取消</button>
           <button class="mini secondary" bindtap="removeMedia" data-client-id="{{item.clientId}}">移除</button>
@@ -78,5 +84,6 @@
   <button class="secondary" wx:if="{{topicForm && !topicTitle && error}}" bindtap="onShow">重新加载话题</button>
   <button class="secondary" wx:if="{{canDiscardSubmission}}" bindtap="discardSubmission" disabled="{{busy || uploading}}">放弃这次投稿，另写一条</button>
   <button wx:if="{{published}}" bindtap="returnToTopic">返回话题</button>
-  <button wx:else class="save-post" bindtap="save" loading="{{busy}}" disabled="{{busy || (topicForm && !topicTitle)}}">{{id ? '保存修改' : topicForm ? '发布回忆' : '发布这个片刻'}}</button>
+  <button wx:elif="{{editConflict}}" bindtap="reloadLatest" disabled="{{busy || uploading}}">保留草稿并加载最新版</button>
+  <button wx:else class="save-post" bindtap="save" loading="{{busy}}" disabled="{{busy || (topicForm && !topicTitle)}}">{{capsule ? '保存时光胶囊' : id ? '保存修改' : topicForm ? '发布回忆' : '发布这个片刻'}}</button>
 </view>

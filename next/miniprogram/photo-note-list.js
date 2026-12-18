@@ -1,3 +1,20 @@
+// 留言正文不可修改，增量返回旧留言的可见 ID。恢复账号可能使已消失的旧 ID 重新出现。
+export async function readPhotoNotes(request, base, previous = [], current = () => true) {
+  const url = base + "/notes";
+  if (!previous.length) return request(url);
+  const delta = await request(url + "?after=" + previous[0].id);
+  if (Array.isArray(delta)) return delta; // 兼容尚未升级的服务端。
+  if (!current()) return [];
+  const cached = new Map(previous.map(n => [n.id, n]));
+  const result = [...delta.items];
+  for (const { id, hasCutout } of delta.previous) {
+    const note = cached.get(id);
+    if (!note) return request(url);
+    result.push(Boolean(hasCutout) === Boolean(note.hasCutout) ? note : { ...note, hasCutout: !!hasCutout });
+  }
+  return result;
+}
+
 // 全图编号沿用服务端的最新顺序。筛选和倒序只改变展示，不改变照片上的编号。
 export function selectPhotoNotes(notes, { query = "", mine = false, userId = null, oldest = false } = {}) {
   const normalize = value => value.normalize("NFKC").toLowerCase();
@@ -83,6 +100,32 @@ export function photoThreads(visibleNotes, allNotes = visibleNotes) {
   return threads;
 }
 
+// 只渲染当前页。折叠组只占一行，跨页时重复显示组头，组内计数和全图编号不变。
+const pageSize = 24;
+export function photoNotePage(sections, page, folded, focusId = 0) {
+  let length = 0;
+  const spans = [];
+  for (const section of sections) {
+    const count = section.notes.length > 1 && folded(section.key) ? 1 : section.notes.length;
+    if (focusId) {
+      const index = section.notes.findIndex(note => note.id === focusId);
+      if (index >= 0) page = Math.floor((length + Math.min(index, count - 1)) / pageSize) + 1;
+    }
+    spans.push({ section, start: length, end: length + count });
+    length += count;
+  }
+  const pages = Math.max(1, Math.ceil(length / pageSize));
+  page = Math.max(1, Math.min(page, pages));
+  const from = (page - 1) * pageSize, to = from + pageSize;
+  const rows = [];
+  for (const { section, start, end } of spans) {
+    if (end <= from || start >= to || end === start) continue;
+    const notes = section.notes.slice(Math.max(0, from - start), Math.min(to, end) - start);
+    rows.push({ ...section, notes, firstId: notes[0].id });
+  }
+  return { rows, page, pages };
+}
+
 export function regionDraft(draft, candidate) {
   const origin = draft.origin || { x: draft.x, y: draft.y };
   return { ...origin, origin, ...candidate };
@@ -106,6 +149,23 @@ export function segmentError(error, hasRegion) {
   const status = error.status ?? error.statusCode;
   const reason = [400, 422, 429].includes(status) && error.message ? error.message : "识别暂不可用";
   return hasRegion ? reason : reason + "，请重新识别或选择「仅点选」。";
+}
+
+// 常见的缓存命中无需额外请求。只在等待时轮询，进度读取失败不打断实际推理。
+export function followSegmentQueue(check, display) {
+  const requestId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  let stopped = false;
+  let timer = setTimeout(refresh, 500);
+  async function refresh() {
+    let ahead;
+    try { ahead = await check(requestId); }
+    catch { ahead = null; }
+    if (stopped) return;
+    const queued = Number.isSafeInteger(ahead) && ahead > 0;
+    display(queued ? ahead : 0);
+    if (queued) timer = setTimeout(refresh, 1000);
+  }
+  return { requestId, stop() { stopped = true; clearTimeout(timer); } };
 }
 
 // 重新识别时沿用最后一次请求。用户改过的区域名称只用于保存，不影响识别条件。

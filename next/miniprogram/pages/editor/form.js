@@ -22,6 +22,8 @@ function emptyDraft() {
     failedCount: 0, canAddImage: true, canAddVideo: true, mediaLimit: 9,
     error: "",
     id: null,
+    version: null,
+    editConflict: false,
     checkingEdit: false,
     editCheckError: "",
     published: false,
@@ -32,7 +34,7 @@ function emptyDraft() {
 }
 
 function restoreMedia(media) {
-  if (media.id) return { ...a.media(media), previewKey: "id-" + media.id };
+  if (media.id) return box.attachment(media);
   try {
     wx.getFileSystemManager().accessSync(media.localPath);
     return { ...media, previewKey: media.localPath, url: media.localPath,
@@ -61,11 +63,11 @@ module.exports = function editor(topicForm = false) {
   return {
     data: { ...emptyDraft(), topicForm, topicTitle: "", drafts: [] },
     createQueue() {
-      const session = this.draft?.token || "";
+      const draft = this.draft;
       const queue = new UploadQueue({
-        getToken: () => session,
+        onUnauthorized: a.expireSession,
         onChange: (items, progressOnly) => {
-          if (!this.unloaded && this.mediaQueue === queue && session === wx.getStorageSync("moment-token")) {
+          if (this.mediaQueue === queue && this.currentDraft(draft)) {
             this.applyMedia(items);
             // 草稿只记录附件和状态，不需要每次进度回调都同步写入本地存储。
             if (!progressOnly && !this.restoringQueue) this.persist();
@@ -80,6 +82,8 @@ module.exports = function editor(topicForm = false) {
     },
     replaceQueue(attachments = []) {
       const previous = this.mediaQueue;
+      const previousPreviews = this.previews;
+      this.previews = new Map();
       const queue = this.createQueue();
       this.mediaQueue = queue;
       this.restoringQueue = true;
@@ -96,6 +100,7 @@ module.exports = function editor(topicForm = false) {
       } catch (error) {
         queue.dispose();
         this.mediaQueue = previous;
+        this.previews = previousPreviews;
         throw error;
       } finally {
         this.restoringQueue = false;
@@ -104,10 +109,38 @@ module.exports = function editor(topicForm = false) {
       return queue;
     },
     restoreMediaAttachments(items) { return this.replaceQueue(items).attachments(); },
+    async loadPreview(id) {
+      const draft = this.draft;
+      const previews = this.previews;
+      if (!a.previewTicket || this.data.checkingEdit || !this.currentDraft(draft) || previews.get(id)?.pending) return;
+      const preview = { pending: true };
+      previews.set(id, preview);
+      try {
+        Object.assign(preview, await a.previewTicket(id));
+      } catch (error) {
+        preview.error = error.statusCode === 404 ? "附件已失效，请移除后重新选择" : error.message || "预览失败，请重试";
+      }
+      preview.pending = false;
+      if (this.currentDraft(draft) && this.previews === previews && previews.get(id) === preview)
+        this.applyMedia(this.mediaQueue.snapshot());
+    },
+    retryPreview(e) {
+      const id = Number(e.currentTarget.dataset.id);
+      if (this.data.media.some(m => m.id === id)) this.loadPreview(id);
+    },
+    refreshPreviews() {
+      return Promise.all(this.data.media.filter(m => {
+        if (!m.id) return false;
+        const preview = this.previews.get(m.id);
+        return !preview || preview.expiresAt <= Date.now() + 15_000;
+      }).map(m => this.loadPreview(m.id)));
+    },
     applyMedia(items) {
       const media = items.map((item, index) => {
-        const previewUrl = item.id ? a.media(item).url : item.status === "missing" ? "" : item.localPath;
-        return { ...item, url: previewUrl, previewUrl, previewKey: item.clientId, position: index + 1,
+        const preview = this.previews.get(item.id);
+        if (item.id && !preview) this.loadPreview(item.id);
+        const previewUrl = item.id ? preview?.url || "" : item.status === "missing" ? "" : item.localPath;
+        return { ...item, previewUrl, previewFailure: preview?.error || "", previewKey: item.clientId, position: index + 1,
           statusText: item.status === "uploading" && item.progress === 100 ? "正在确认文件" : STATUS_TEXT[item.status] || item.status };
       });
       const types = new Set(media.map(item => item.type));
@@ -129,14 +162,29 @@ module.exports = function editor(topicForm = false) {
       // 进场动画结束后再返回，避免微信接受 navigateBack 却仍停留在表单。
       if (this.data.published) this.returnToTopic();
     },
+    endSession(token, expired) {
+      if (this.draft?.token !== token) return;
+      this.persist();
+      this.resumeDraft = expired && this.data.activeKey
+        ? { scope: this.draft.scope, key: this.data.activeKey } : null;
+      this.mediaQueue?.dispose();
+      this.previews?.clear();
+      this.draft = null;
+      this.setData({ ...emptyDraft(), drafts: [], topicTitle: "" });
+    },
     syncSession() {
+      if (!this.stopSessionListener && a.onSessionEnd)
+        this.stopSessionListener = a.onSessionEnd((token, expired) => this.endSession(token, expired));
       const token = wx.getStorageSync("moment-token") || "";
-      if (!this.draft || this.draft.token !== token) {
-        const userId = token && wx.getStorageSync("moment-user")?.id;
-        const sameUser = !!userId && userId === this.draft?.userId;
-        const guestForm = this.draft && !this.draft.token && userId
-          ? { title: this.data.title, body: this.data.body, tags: this.data.tags } : {};
-        this.draft = { token, userId, createAttempt: sameUser ? this.draft.createAttempt : null };
+      const userId = token && wx.getStorageSync("moment-user")?.id;
+      const scope = box.storageKey(userId);
+      const origin = getApp().globalData.api;
+      if (!this.draft || this.draft.token !== token || this.draft.scope !== scope || this.draft.origin !== origin) {
+        const sameUser = !!userId && origin === this.draft?.origin && scope === this.draft?.scope;
+        const guestForm = this.draft && this.draft.origin === origin && !this.draft.token && userId
+          ? { title: this.data.title, body: this.data.body, tags: this.data.tags, topicId: this.data.topicId,
+            ...capsuleFields(this.data) } : {};
+        this.draft = { token, userId, scope, origin, createAttempt: sameUser ? this.draft.createAttempt : null };
         if (sameUser) {
           this.setData({
             media: this.data.media.map(m => m.id ? restoreMedia(m) : m),
@@ -144,20 +192,27 @@ module.exports = function editor(topicForm = false) {
           });
         } else {
           this.loadEditContent = false;
-          this.setData({ ...emptyDraft(), ...guestForm });
-          if (guestForm.title || guestForm.body || guestForm.tags) this.persist();
+          this.setData({ ...emptyDraft(), ...guestForm, topicTitle: "" });
+          if (guestForm.title || guestForm.body || guestForm.tags || guestForm.capsule) this.persist();
         }
         this.refreshBox();
-        this.replaceQueue(this.data.media);
+        const resume = this.resumeDraft;
+        if (token) this.resumeDraft = null;
+        const saved = resume && scope === resume.scope && !this.data.activeKey &&
+          this.availableDrafts().find(record => record.key === resume.key);
+        if (saved) this.openRecord(saved);
+        else this.replaceQueue(this.data.media);
       }
       return this.draft;
     },
     currentDraft(draft) {
-      return !this.unloaded && this.draft === draft && draft.token === wx.getStorageSync("moment-token");
+      return !this.unloaded && !!draft && this.draft === draft && draft.origin === getApp().globalData.api &&
+        draft.token === (wx.getStorageSync("moment-token") || "");
     },
     onUnload() {
       this.persist();
       this.unloaded = true;
+      this.stopSessionListener?.();
       this.mediaQueue?.dispose();
     },
     onHide() {
@@ -180,12 +235,13 @@ module.exports = function editor(topicForm = false) {
           return false;
         }
         const fields = this.loadEditContent ? {
-          title: post.title, body: post.body, tags: post.tags.join("，"),
+          title: post.title, body: post.body, tags: post.tags.join("，"), version: post.version ?? null,
           media: post.media.map(restoreMedia), topicId: post.topic_id,
-        } : {};
+        } : { editConflict: Number.isSafeInteger(post.version) && this.data.version !== post.version };
         this.loadEditContent = false;
         this.setData({ ...fields, checkingEdit: false });
         if (fields.media) this.replaceQueue(fields.media);
+        if (fields.editConflict) this.persist();
         return true;
       } catch (error) {
         if (!current()) return false;
@@ -193,6 +249,13 @@ module.exports = function editor(topicForm = false) {
         else this.setData({ editCheckError: error.message });
         return false;
       }
+    },
+    async reloadLatest() {
+      if (!this.data.editConflict || this.data.busy || this.data.uploading || !this.persist()) return;
+      // 旧稿留在草稿箱。新表单只从服务端读取，不能给旧字段直接换上新版本号。
+      this.showForm({ id: this.data.id, checkingEdit: true });
+      this.loadEditContent = true;
+      await this.onShow();
     },
     discardEdit(message) {
       this.loadEditContent = false;
@@ -209,7 +272,7 @@ module.exports = function editor(topicForm = false) {
     },
     refreshBox() {
       this.setData({ drafts: this.availableDrafts().map(item => ({
-        key: item.key, label: item.title || item.body.slice(0, 25) || "未命名草稿",
+        key: item.key, label: (item.editConflict ? "旧版草稿 · " : "") + (item.title || item.body.slice(0, 25) || "未命名草稿"),
       })) });
     },
     persist() {
@@ -246,7 +309,7 @@ module.exports = function editor(topicForm = false) {
     openRecord(record) {
       const media = record.media.map(restoreMedia);
       this.showForm({
-        ...capsuleFields(record), id: record.id, title: record.title, body: record.body,
+        ...capsuleFields(record), id: record.id, version: record.version ?? null, title: record.title, body: record.body,
         tags: record.tags, topicId: record.topicId, media, checkingEdit: !!record.id,
         error: media.some(m => m.status === "missing") ? "本地附件已失效，请移除后重新选择图片或视频" : "",
       }, record);
@@ -264,7 +327,7 @@ module.exports = function editor(topicForm = false) {
       const record = this.availableDrafts().find(item => item.key === e.currentTarget.dataset.key);
       if (!record) return;
       this.openRecord(record);
-      if (record.id) await this.verifyEdit(this.draft);
+      if (record.id && await this.verifyEdit(this.draft)) void this.refreshPreviews();
     },
     async deleteDraft(e) {
       const draft = this.draft;
@@ -286,7 +349,7 @@ module.exports = function editor(topicForm = false) {
       }
       if (!topicForm && !this.draft.token) return;
       if (edit && this.persist()) {
-        const saved = this.availableDrafts().find(item => item.id === edit.id);
+        const saved = this.availableDrafts().find(item => item.id === edit.id && !item.editConflict);
         if (saved) {
           this.openRecord(saved);
         } else {
@@ -296,6 +359,7 @@ module.exports = function editor(topicForm = false) {
       }
       const draft = this.draft;
       if (this.data.id && !(await this.verifyEdit(draft))) return;
+      void this.refreshPreviews();
       try {
         const options = await a.request("/topics");
         const topics = [NO_TOPIC, ...options];
@@ -357,10 +421,20 @@ module.exports = function editor(topicForm = false) {
         }
       }
     },
-    previewImage(e) { wx.previewImage({ current: e.currentTarget.dataset.url,
-      urls: this.data.media.filter(item => item.type === "image" && item.previewUrl).map(item => item.previewUrl) }); },
+    async previewImage(e) {
+      const draft = this.draft;
+      const key = e.currentTarget.dataset.clientId;
+      await this.refreshPreviews();
+      if (!this.currentDraft(draft)) return;
+      const images = this.data.media.filter(item => item.type === "image" && item.previewUrl);
+      const current = images.find(item => item.clientId === key);
+      if (current) wx.previewImage({ current: current.previewUrl, urls: images.map(item => item.previewUrl) });
+    },
     videoError(e) {
-      if (e.currentTarget.dataset.src === this.data.media[0]?.previewUrl) this.setData({ previewError: true });
+      const video = this.data.media[0];
+      if (!video || e.currentTarget.dataset.src !== video.previewUrl) return;
+      if (this.previews.get(video.id)?.expiresAt <= Date.now()) this.loadPreview(video.id);
+      else this.setData({ previewError: true });
     },
     cancelUpload(e) { if (!this.data.busy) this.ensureQueue().cancel(e.currentTarget.dataset.clientId); },
     retryUpload(e) { if (!this.data.busy) this.ensureQueue().retry(e.currentTarget.dataset.clientId); },
@@ -391,7 +465,7 @@ module.exports = function editor(topicForm = false) {
     },
     async save() {
       const draft = this.syncSession();
-      if (!a.login() || this.data.busy || this.data.published || this.data.checkingEdit) return;
+      if (!a.login() || this.data.busy || this.data.published || this.data.checkingEdit || this.data.editConflict) return;
       const prepared = prepareMediaSubmission(this.ensureQueue());
       if (!prepared.ok) { this.setData({ error: prepared.message }); a.report(Error(prepared.message)); return; }
       if (topicForm && (!this.data.topicTitle || this.data.topicId !== this.fixedTopicId)) {
@@ -421,7 +495,7 @@ module.exports = function editor(topicForm = false) {
           mediaIds: prepared.mediaIds,
         };
         if (editing) {
-          await a.request("/posts/" + this.data.id, "PUT", body);
+          await a.request("/posts/" + this.data.id, "PUT", { ...body, version: this.data.version });
         } else {
           const signature = JSON.stringify(body);
           if (!draft.createAttempt) {
@@ -451,7 +525,10 @@ module.exports = function editor(topicForm = false) {
         wx.showToast({ title: "片刻已保存" });
         wx.switchTab({ url: editing ? "/pages/me/me" : "/pages/home/home" });
       } catch (e) {
-        if (this.currentDraft(draft))
+        if (this.currentDraft(draft) && this.data.id && e.statusCode === 409) {
+          this.setData({ editConflict: true, error: "" });
+          this.persist();
+        } else if (this.currentDraft(draft))
           this.setData({ error: e.message || "发布失败，请重试", canDiscardSubmission: !!draft.createAttempt });
       } finally {
         if (this.currentDraft(draft)) this.setData({ busy: false });

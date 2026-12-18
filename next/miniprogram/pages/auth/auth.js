@@ -38,8 +38,9 @@ Page({
       );
       // 离开登录页即取消这次登录，迟到的回包不能再写会话或退栈。
       if (this.unloaded) return;
-      wx.setStorageSync("moment-token", b.token);
+      wx.setStorageSync("moment-session-origin", getApp().globalData.api || "http://127.0.0.1:8088");
       wx.setStorageSync("moment-user", b.user);
+      wx.setStorageSync("moment-token", b.token);
       getApp().globalData.user = b.user;
       if (this.data.register) wx.switchTab({ url: "/pages/home/home" });
       else wx.navigateBack();

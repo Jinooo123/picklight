@@ -16,7 +16,7 @@
           <view class="body" wx:if="{{item.body}}">{{item.body}}</view>
           <view class="meta topic-byline"><text>{{item.author}}</text><text class="published-at">{{item.publishedAt}}</text></view>
           <block wx:for="{{item.media}}" wx:for-item="file" wx:key="id">
-            <image wx:if="{{file.type === 'image'}}" class="cover" src="{{file.url}}" mode="aspectFit" lazy-load />
+            <image wx:if="{{file.type === 'image'}}" class="cover" src="{{file.thumbnailUrl || file.url}}" mode="aspectFit" lazy-load />
           </block>
         </block>
         <text class="chip">查看片刻详情 ›</text>

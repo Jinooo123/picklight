@@ -44,9 +44,9 @@
         </button>
       </view>
       <view wx:if="{{notes.length && !imageError && !picking && !draft}}" class="note-pager">
-        <button class="control" data-step="-1" bindtap="stepNote" aria-label="上一条照片留言" disabled="{{notes.length === 1 && selectedPosition}}"><text class="chevron left" aria-hidden="true"></text></button>
-        <text class="pager-position">{{selectedPosition ? '第 ' + selectedPosition + ' / ' + notes.length + ' 条' : notes.length + ' 条留言'}}</text>
-        <button class="control" data-step="1" bindtap="stepNote" aria-label="下一条照片留言" disabled="{{notes.length === 1 && selectedPosition}}"><text class="chevron" aria-hidden="true"></text></button>
+        <button class="control" data-step="-1" bindtap="stepNote" aria-label="上一条照片留言" disabled="{{matchCount === 1 && selectedPosition}}"><text class="chevron left" aria-hidden="true"></text></button>
+        <text class="pager-position">{{selectedPosition ? '第 ' + selectedPosition + ' / ' + matchCount + ' 条' : matchCount + ' 条留言'}}</text>
+        <button class="control" data-step="1" bindtap="stepNote" aria-label="下一条照片留言" disabled="{{matchCount === 1 && selectedPosition}}"><text class="chevron" aria-hidden="true"></text></button>
       </view>
     </view>
   </view>
@@ -90,7 +90,7 @@
   <view wx:if="{{draft && !picking && !loading && !error}}" class="note-compose">
     <view class="region-controls" wx:if="{{(photos[index].canSegment || draft.regionId || needsRegionChoice) && !writeState}}">
       <block wx:if="{{segmenting}}">
-        <text class="segment-status">正在识别物体，可先写留言…</text>
+        <text class="segment-status" aria-live="polite">{{queueAhead ? '排队中，前方还有 ' + queueAhead + ' 个任务' : '正在识别物体'}}，可先写留言…</text>
         <button class="control" bindtap="cancelSegment">{{draft.regionId ? '取消识别' : '仅点选'}}</button>
       </block>
       <block wx:elif="{{draft.regionId}}">
@@ -140,7 +140,7 @@
       <button wx:if="{{writeState !== 'ended'}}" class="control note-save" bindtap="save" loading="{{saving}}" disabled="{{saving || segmenting || needsRegionChoice || expired || !bodyLength || bodyLength > 500}}">{{writeState === 'unconfirmed' ? '重新确认' : '保存留言'}}</button>
     </view>
   </view>
-  <view class="notes-heading" aria-role="heading">本图留言 <text class="note-count">{{query || mine ? notes.length + ' / ' + totalNotes : totalNotes}} 条{{objectCount ? ' · ' + objectCount + ' 个物体' : ''}}</text></view>
+  <view class="notes-heading" aria-role="heading">本图留言 <text class="note-count">{{query || mine ? matchCount + ' / ' + totalNotes : totalNotes}} 条{{objectCount ? ' · ' + objectCount + ' 个物体' : ''}}</text></view>
   <view wx:if="{{totalNotes}}" class="note-filters">
     <view wx:if="{{objectCount}}" class="thread-switch">
       <button class="control {{!byTime ? 'chosen' : ''}}" data-view="objects" bindtap="switchList" aria-role="radio" aria-checked="{{!byTime}}">按物体</button>
@@ -162,6 +162,11 @@
   <view wx:elif="{{loading}}" class="list-state">正在加载留言…</view>
   <view wx:elif="{{!totalNotes}}" class="list-state">这张照片还没有留言。</view>
   <view wx:elif="{{!notes.length}}" class="empty-results">没有符合条件的留言</view>
+  <view wx:if="{{notePages > 1}}" class="list-pages">
+    <button class="control" data-step="-1" disabled="{{notePage === 1}}" bindtap="changeNotePage">上一页</button>
+    <text aria-live="polite">{{notePage}} / {{notePages}}</text>
+    <button class="control" data-step="1" disabled="{{notePage === notePages}}" bindtap="changeNotePage">下一页</button>
+  </view>
   <block wx:for="{{notes}}" wx:key="id">
     <view wx:if="{{item.thread}}" class="thread-head {{item.regionId && item.regionId === selected.regionId ? 'thread-active' : ''}}">
       <button wx:if="{{item.regionId}}" class="control thread-title" data-id="{{item.id}}" data-locate="true" bindtap="selectNote"
@@ -191,4 +196,9 @@
       </view>
     </view>
   </block>
+  <view wx:if="{{notePages > 1}}" class="list-pages">
+    <button class="control" data-step="-1" data-scroll="true" disabled="{{notePage === 1}}" bindtap="changeNotePage">上一页</button>
+    <text>{{notePage}} / {{notePages}}</text>
+    <button class="control" data-step="1" data-scroll="true" disabled="{{notePage === notePages}}" bindtap="changeNotePage">下一页</button>
+  </view>
 </view>

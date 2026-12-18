@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { ArrowLeft, ArrowUpDown, Check, ChevronLeft, ChevronRight, Eye, EyeOff, ImageOff, Layers, MapPin, MessageCirclePlus, Search, Trash2 } from "lucide-vue-next";
 import { groupPhotoNotes, selectPhotoNotes, photoThreads, noteKey, regionDraft, canRepick, readCandidates, segmentError, segmentPrompt, cycleMarker,
-  readLayers, retainLayers, hitRegion, resolveRegion, optionalLayerData, relatedRegions, focusTransform, promptPoints, refinePoints } from "../../miniprogram/photo-note-list.js";
+  readLayers, retainLayers, hitRegion, resolveRegion, optionalLayerData, relatedRegions, focusTransform, promptPoints, refinePoints,
+  followSegmentQueue, photoNotePage, readPhotoNotes } from "../../miniprogram/photo-note-list.js";
 
 const props = defineProps({
   postId: { type: Number, required: true },
@@ -29,7 +30,7 @@ let cueTimer;
 const ratio = ref(0), imageFailed = ref(false), imageAttempt = ref(0);
 const draft = defineModel("draft", { default: null });
 const viewState = defineModel("viewState", { type: Object, required: true });
-const notes = ref([]);
+const notes = shallowRef([]);
 let pendingPin = !draft.value && viewState.value.handledFocus !== props.focusRequest ? props.focusRequest?.noteId : null;
 if (pendingPin) viewState.value.selectedId = pendingPin;
 const searchInput = ref(null);
@@ -53,10 +54,30 @@ const selectedObject = computed(() => objects.value.get(selectedNote.value?.regi
 const memorySubject = computed(() => selectedNote.value?.subject || selectedObject.value?.subject);
 const draftObject = computed(() => objects.value.get(draft.value?.regionId));
 const folded = ref(new Set());
-function toggleThread(key) {
+const listHeading = ref(null), page = ref(1);
+const isFolded = key => folded.value.has(key);
+const list = computed(() => photoNotePage(sections.value, page.value, isFolded));
+function revealRow(id) {
+  page.value = photoNotePage(sections.value, page.value, isFolded, id).page;
+}
+function toggleThread({ key, firstId }) {
   if (folded.value.has(key)) folded.value.delete(key);
   else folded.value.add(key);
+  revealRow(firstId);
 }
+async function changePage(step) {
+  page.value = list.value.page + step;
+  await nextTick();
+  listHeading.value?.focus({ preventScroll: true });
+  listHeading.value?.scrollIntoView({ block: "start" });
+}
+watch([() => viewState.value.byTime, () => viewState.value.oldest, () => viewState.value.query, () => viewState.value.mine], () => {
+  page.value = 1;
+});
+watch([sections, selectedIndex], () => {
+  if (selectedNote.value) revealRow(selectedNote.value.id);
+  else page.value = list.value.page;
+}, { flush: "post" });
 const layers = shallowRef(new Map());
 const markerGroups = computed(() => groupPhotoNotes(visibleNotes.value, layers.value));
 const related = computed(() => relatedRegions(visibleNotes.value, layers.value, selectedNote.value, objects.value));
@@ -121,7 +142,7 @@ function candidateLabel(candidate, index) {
   const name = group ? `${group.label}，已有 ${group.count} 条留言` : candidate.matched;
   return `轮廓 ${index + 1}` + (name ? " · " + name : "");
 }
-const segmenting = ref(false), segmentMessage = ref("");
+const segmenting = ref(false), segmentMessage = ref(""), queueAhead = ref(0);
 let segmentRequest;
 const photoPath = computed(() => `/posts/${props.postId}/media/${props.photo.id}`);
 const overlay = computed(() => {
@@ -184,14 +205,21 @@ async function segment(points = null) {
   // 识别意图随草稿跨组件重建保留。选中轮廓或明确选择仅点选时才解除。
   if (!note.regionId) note.needsRegion = true;
   const request = segmentRequest = new AbortController();
+  queueAhead.value = 0;
+  const path = photoPath.value + "/segments";
+  const progress = followSegmentQueue(
+    id => props.request(path + "/" + id, { signal: request.signal }),
+    ahead => { queueAhead.value = ahead; },
+  );
+  request.signal.addEventListener("abort", progress.stop, { once: true });
   refining.value = null;
   segmenting.value = true;
   segmentMessage.value = "";
   error.value = "";
   try {
-    const result = await props.request(photoPath.value + "/segments", {
+    const result = await props.request(path, {
       method: "POST", signal: request.signal,
-      body: segmentPrompt(note, note.concept, points),
+      body: { ...segmentPrompt(note, note.concept, points), requestId: progress.requestId },
     });
     if (request.signal.aborted || draft.value !== note) return;
     const choices = readCandidates(result);
@@ -206,7 +234,11 @@ async function segment(points = null) {
     if (e.status === 404) emit("unavailable", props.postId);
     else segmentMessage.value = segmentError(e, !!note.regionId);
   } finally {
-    if (segmentRequest === request) segmenting.value = false;
+    request.abort();
+    if (segmentRequest === request) {
+      segmentRequest = null;
+      segmenting.value = false;
+    }
   }
 }
 
@@ -262,6 +294,7 @@ function scheduleCueEnd(delay = 1500) {
 }
 function indicateLocation(id) {
   folded.value.delete(selectedNote.value?.regionId || "points");
+  revealRow(id);
   clearCue();
   if (viewState.value.markersVisible) return;
   cueId.value = id;
@@ -296,7 +329,7 @@ async function load() {
   loading.value = true;
   readError.value = "";
   try {
-    const result = await props.request(photoPath.value + "/notes");
+    const result = await readPhotoNotes(props.request, photoPath.value, notes.value, () => alive && readVersion === version);
     if (!alive || readVersion !== version) return;
     notes.value = result;
     const retained = retainLayers(layers.value, result);
@@ -556,6 +589,7 @@ async function locate(id, fromPin = false) {
   pendingPin = fromPin ? null : id;
   if (!fromPin) return focusPendingPin();
   folded.value.delete(selectedNote.value?.regionId || "points");
+  revealRow(id);
   await nextTick();
   reading.value?.focus({ preventScroll: true });
   reading.value?.scrollIntoView({ block: "nearest" });
@@ -751,7 +785,7 @@ async function remove(note) {
     <form v-if="draft && !picking && (!imageFailed || fixedDraft)" class="note-compose" @submit.prevent="save">
       <div v-if="(photo.canSegment || draft.regionId || draft.needsRegion) && !fixedDraft" class="region-controls">
         <template v-if="segmenting">
-          <span role="status">正在识别物体…</span>
+          <span class="queue-status" role="status">{{ queueAhead ? '排队中，前方还有 ' + queueAhead + ' 个任务' : '正在识别物体' }}，可先写留言…</span>
           <button type="button" @click="draft.regionId ? resetSegment() : chooseRegion(-1)">{{ draft.regionId ? '取消识别' : '仅点选' }}</button>
         </template>
         <template v-else-if="draft.regionId">
@@ -810,7 +844,7 @@ async function remove(note) {
     <p v-if="loading" class="hint" role="status">正在加载留言…</p>
     <p v-else-if="!notes.length && !readError" class="hint">这张照片还没有留言。</p>
     <div v-if="notes.length" class="list-heading">
-      <h3 class="list-title">留言 <small>{{ notes.length }} 条{{ objects.size ? ' · ' + objects.size + ' 个物体' : '' }}</small></h3>
+      <h3 ref="listHeading" tabindex="-1" class="list-title">留言 <small>{{ notes.length }} 条{{ objects.size ? ' · ' + objects.size + ' 个物体' : '' }}</small></h3>
       <div v-if="objects.size" class="list-mode" role="group" aria-label="留言展示方式">
         <button type="button" :aria-pressed="grouped" @click="viewState.byTime = false">按物体</button>
         <button type="button" :aria-pressed="!grouped" @click="viewState.byTime = true">按时间</button>
@@ -828,7 +862,12 @@ async function remove(note) {
       <button class="subtle" type="button" @click="clearFilters(); searchInput?.focus()">清除筛选</button>
     </div>
     <div v-if="visibleNotes.length">
-      <section v-for="thread in sections" :key="thread.key"
+      <div v-if="list.pages > 1" class="list-pages">
+        <button type="button" :disabled="list.page === 1" @click="changePage(-1)">上一页</button>
+        <span role="status">{{ list.page }} / {{ list.pages }}</span>
+        <button type="button" :disabled="list.page === list.pages" @click="changePage(1)">下一页</button>
+      </div>
+      <section v-for="thread in list.rows" :key="thread.key"
         :class="{ thread: grouped, active: grouped && !!thread.regionId && selectedNote?.regionId === thread.regionId }">
         <div v-if="grouped" class="thread-bar">
           <template v-if="thread.regionId">
@@ -850,7 +889,7 @@ async function remove(note) {
             <MapPin :size="16" /><strong>{{ thread.label }}</strong><small>{{ thread.count }} 条</small>
           </template>
           <button v-if="thread.count > 1" type="button" class="thread-fold" :aria-expanded="!folded.has(thread.key)"
-            :aria-label="(folded.has(thread.key) ? '展开' : '收起') + thread.label + '的留言'" @click="toggleThread(thread.key)">
+            :aria-label="(folded.has(thread.key) ? '展开' : '收起') + thread.label + '的留言'" @click="toggleThread(thread)">
             <ChevronRight :size="17" />
           </button>
         </div>
@@ -868,6 +907,11 @@ async function remove(note) {
           </li>
         </ul>
       </section>
+      <div v-if="list.pages > 1" class="list-pages">
+        <button type="button" :disabled="list.page === 1" @click="changePage(-1)">上一页</button>
+        <span>{{ list.page }} / {{ list.pages }}</span>
+        <button type="button" :disabled="list.page === list.pages" @click="changePage(1)">下一页</button>
+      </div>
     </div>
   </section>
 </template>
@@ -926,6 +970,7 @@ async function remove(note) {
 .region-controls input { flex: 1 1 9rem; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 9px; font: inherit; }
 .region-controls .subject { flex-basis: 100%; }
 .region-controls > span { margin-right: auto; font-size: .9rem; white-space: nowrap; }
+.region-controls > .queue-status { flex: 1 1 12rem; white-space: normal; line-height: 1.5; }
 .region-controls button { color: #803923; background: #f6e8d9; padding: 0 12px; border-radius: 8px; min-height: 40px; white-space: nowrap; }
 .region-status { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
 .region-status img, .region-options span {
@@ -1046,7 +1091,7 @@ async function remove(note) {
 .compose-actions button { min-height: 38px; padding: 0 12px; border-radius: 7px; }
 .compose-actions .primary { border-color: var(--accent); color: #fff; background: var(--accent); }
 .list-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px; margin: 21px 0 10px; }
-.list-title { display: flex; align-items: baseline; gap: 9px; margin: 0; font-size: 1.05rem; font-weight: 650; }
+.list-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 9px; margin: 0; font-size: 1.05rem; font-weight: 650; scroll-margin-top: 90px; }
 .list-title small, .thread-bar small { font: 500 12px/1.4 system-ui; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
 .list-mode { display: flex; padding: 3px; border-radius: 9px; background: #edeee6; }
 .list-mode button { min-height: 32px; padding: 0 12px; font-size: .85rem; border-radius: 7px; }
@@ -1066,6 +1111,9 @@ async function remove(note) {
 .filter-result { justify-content: space-between; gap: 8px; margin-top: 6px; color: var(--muted); font-size: .85rem; }
 .filter-result button { min-height: 32px; padding: 0 4px; color: var(--accent); }
 .photo-notes ul { padding: 0; margin: 12px 0 0; list-style: none; }
+.list-pages { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 10px 0; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; font-size: .85rem; }
+.list-pages button { padding: 0 14px; min-height: 38px; color: var(--ink); background: #edeee6; border-radius: 12px; }
+.list-pages button:disabled { opacity: .5; }
 .thread { margin: 14px 0; border: 1px solid var(--line); border-radius: 12px; }
 .thread.active { border-color: #8ca999; }
 .thread-bar, .thread-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
